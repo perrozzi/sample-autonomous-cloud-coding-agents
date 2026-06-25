@@ -57,6 +57,7 @@ import { TaskOrchestrator } from '../constructs/task-orchestrator';
 import { TaskTable } from '../constructs/task-table';
 import { TraceArtifactsBucket } from '../constructs/trace-artifacts-bucket';
 import { UserConcurrencyTable } from '../constructs/user-concurrency-table';
+import { WebappConstruct } from '../constructs/webapp';
 import { WebhookTable } from '../constructs/webhook-table';
 
 /** Max length of the Bedrock Guardrail name (CloudFormation constraint). */
@@ -1085,6 +1086,25 @@ export class AgentStack extends Stack {
     new CfnOutput(this, 'AppClientId', {
       value: taskApi.appClientId,
       description: 'Cognito App Client ID',
+    });
+
+    // ── Webapp (companion web UI) ─────────────────────────────────────────────
+    // Deploys the Next.js webapp in webapp/ serverlessly alongside the existing
+    // stack without touching any existing resources.  The webapp calls the
+    // existing /v1/ API with Cognito-authenticated requests.
+    //
+    // Prerequisite: run ``cd webapp && npm run build`` before ``cdk deploy``.
+    // The CDK synth step does NOT require the build artifacts to be present.
+    const webapp = new WebappConstruct(this, 'Webapp', {
+      userPoolId: taskApi.userPool.userPoolId,
+      appClientId: taskApi.appClientId,
+      awsRegion: Stack.of(this).region,
+      apiUrl: taskApi.api.url,
+    });
+
+    new CfnOutput(this, 'WebUrl', {
+      value: webapp.distributionUrl,
+      description: 'CloudFront URL for the ABCA companion web UI',
     });
   }
 }

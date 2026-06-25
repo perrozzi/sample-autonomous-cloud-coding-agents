@@ -1,0 +1,19 @@
+# Next.js build output
+.next/
+out/
+
+# Local env files (contain secrets)
+.env.local
+.env.*.local
+
+# npm
+node_modules/
+npm-debug.log*
+
+# TypeScript
+*.tsbuildinfo
+
+# Editor
+.idea/
+.vscode/
+*.swp
