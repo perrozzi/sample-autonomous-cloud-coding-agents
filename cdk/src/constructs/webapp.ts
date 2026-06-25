@@ -167,7 +167,11 @@ export class WebappConstruct extends Construct {
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
       removalPolicy,
-      autoDeleteObjects: true,
+      // autoDeleteObjects is intentionally NOT enabled here: it creates a
+      // CDK custom-resource Lambda whose asset fingerprinting walks the
+      // repo root (via outputFileTracingRoot) and can time out or exhaust
+      // disk space in CI.  Operators should empty the bucket manually before
+      // running cdk destroy, or use the AWS Console / CLI.
     });
 
     // ── Lambda: Next.js standalone server ────────────────────────────────────
@@ -286,18 +290,6 @@ export class WebappConstruct extends Construct {
       {
         id: 'AwsSolutions-S1',
         reason: 'Server access logging not required for the static-assets bucket in this development tier',
-      },
-      {
-        id: 'AwsSolutions-IAM5',
-        reason: 'CDK autoDeleteObjects custom-resource Lambda uses wildcard — CDK-managed role, not configurable by user',
-      },
-      {
-        id: 'AwsSolutions-IAM4',
-        reason: 'CDK autoDeleteObjects custom-resource Lambda uses AWSLambdaBasicExecutionRole — CDK-managed',
-      },
-      {
-        id: 'AwsSolutions-L1',
-        reason: 'CDK autoDeleteObjects custom-resource Lambda runtime is CDK-managed and not configurable',
       },
     ], true);
   }

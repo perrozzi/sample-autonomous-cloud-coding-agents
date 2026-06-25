@@ -16,6 +16,11 @@ docs/dist/
 docs/node_modules/
 docs/.astro/
 
+# Webapp — build artifacts and npm packages not needed in agent image
+webapp/node_modules/
+webapp/.next/
+webapp/package-lock.json
+
 # Shared node_modules
 node_modules/
 
