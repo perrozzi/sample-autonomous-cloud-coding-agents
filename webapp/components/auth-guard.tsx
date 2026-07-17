@@ -21,24 +21,25 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { loadTokens, isTokenExpired } from "@/lib/auth";
+import { getValidIdToken } from "@/lib/auth";
+import { getConfig } from "@/lib/config";
 
 /**
  * Redirects to /sign-in when the user has no stored tokens or when the ID
- * token is expired and cannot be refreshed.  Shows nothing while checking
- * to avoid a flash of the protected content.
+ * token is expired and cannot be refreshed.  Attempts a silent token refresh
+ * before giving up, so a refreshable session (e.g. tab open overnight) is
+ * not unnecessarily terminated.  Shows nothing while checking to avoid a
+ * flash of the protected content.
  */
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [checked, setChecked] = useState(false);
 
   useEffect(() => {
-    const tokens = loadTokens();
-    if (!tokens || isTokenExpired(tokens.expiry)) {
-      router.replace("/sign-in");
-    } else {
-      setChecked(true);
-    }
+    const { appClientId, awsRegion } = getConfig();
+    getValidIdToken(appClientId, awsRegion)
+      .then(() => setChecked(true))
+      .catch(() => router.replace("/sign-in"));
   }, [router]);
 
   if (!checked) {

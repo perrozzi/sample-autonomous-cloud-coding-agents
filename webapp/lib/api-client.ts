@@ -52,8 +52,11 @@ export interface TaskSummary {
 }
 
 export interface ListTasksResponse {
-  readonly tasks: TaskSummary[];
-  readonly next_token?: string;
+  readonly data: TaskSummary[];
+  readonly pagination: {
+    readonly next_token: string | null;
+    readonly has_more: boolean;
+  };
 }
 
 // ── Client ────────────────────────────────────────────────────────────────────

@@ -22,6 +22,7 @@
 import { useEffect, useState } from "react";
 import { ApiClient } from "@/lib/api-client";
 import { clearTokens } from "@/lib/auth";
+import { getConfig } from "@/lib/config";
 import { useRouter } from "next/navigation";
 
 /**
@@ -36,16 +37,13 @@ export default function TasksSummary() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "";
-    const clientId = process.env.NEXT_PUBLIC_APP_CLIENT_ID ?? "";
-    const region = process.env.NEXT_PUBLIC_AWS_REGION ?? "";
-
-    const client = new ApiClient(apiUrl, clientId, region);
+    const { apiUrl, appClientId, awsRegion } = getConfig();
+    const client = new ApiClient(apiUrl, appClientId, awsRegion);
 
     client
       .listTasks()
       .then((resp) => {
-        setCount(resp.tasks.length);
+        setCount(resp.data.length);
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : "Unknown error";

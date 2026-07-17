@@ -21,6 +21,7 @@ import { redirect } from "next/navigation";
 
 /** Root: redirect authenticated users to /home, others to /sign-in. */
 export default function RootPage() {
-  // Middleware handles the actual auth check; this is a fallback redirect.
+  // Auth is enforced by AuthGuard in app/(authenticated)/layout.tsx; this
+  // redirects unauthenticated visitors to /home which AuthGuard then gates.
   redirect("/home");
 }

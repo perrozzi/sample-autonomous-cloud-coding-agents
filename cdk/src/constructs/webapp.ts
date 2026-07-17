@@ -183,8 +183,10 @@ export class WebappConstruct extends Construct {
     // CDK will then detect that .next/standalone has changed and upload the
     // real build artifact as the function code automatically on the next deploy.
     //
-    // The handler path ``server.handler`` is the entry point exported by the
-    // Next.js standalone server (``webapp/.next/standalone/server.js``).
+    // Handler string: ``index.handler`` matches both the inline stub (Lambda
+    // wraps Code.fromInline() in a file named ``index.js``) and the entry-point
+    // wrapper that should be placed at ``index.js`` in the deployment zip,
+    // re-exporting the standalone server handler.
     const serverFnLogGroup = new logs.LogGroup(this, 'ServerFnLogs', {
       removalPolicy,
       retention: logs.RetentionDays.ONE_WEEK,
@@ -211,7 +213,28 @@ export class WebappConstruct extends Construct {
     });
 
     // ── Lambda Function URL ───────────────────────────────────────────────────
-    // No auth on the URL itself — CloudFront is the access layer.
+    /**
+     * Security note — NONE auth type with wildcard CORS:
+     *
+     * The Function URL has no Lambda-managed authentication (`authType: NONE`)
+     * and broad CORS headers (`allowedOrigins: ['*']`).  CloudFront is the
+     * intended access layer, but **Lambda itself does not enforce this** —
+     * callers can bypass CloudFront (and any WAF or rate-limiting attached to
+     * it) by calling the Function URL directly.
+     *
+     * This is an accepted trade-off for the foundation PR.  A follow-up
+     * hardening step should add a Lambda resource-based policy that restricts
+     * invocations to the CloudFront service principal, e.g.:
+     *
+     * ```ts
+     * this.serverFn.addPermission('AllowCloudFront', {
+     *   principal: new iam.ServicePrincipal('cloudfront.amazonaws.com'),
+     *   sourceArn: this.distribution.distributionArn,
+     * });
+     * ```
+     *
+     * Until then, direct Function URL access is possible.
+     */
     const functionUrl = this.serverFn.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
       cors: {

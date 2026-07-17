@@ -22,6 +22,7 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { signIn } from "@/lib/auth";
+import { getConfig } from "@/lib/config";
 import { cn } from "@/lib/utils";
 
 export default function SignInForm() {
@@ -35,13 +36,11 @@ export default function SignInForm() {
     e.preventDefault();
     setError(null);
 
-    const userPoolId = process.env.NEXT_PUBLIC_USER_POOL_ID ?? "";
-    const clientId = process.env.NEXT_PUBLIC_APP_CLIENT_ID ?? "";
-    const region = process.env.NEXT_PUBLIC_AWS_REGION ?? "";
+    const { appClientId, awsRegion } = getConfig();
 
     startTransition(async () => {
       try {
-        await signIn(userPoolId, clientId, region, email, password);
+        await signIn(appClientId, awsRegion, email, password);
         router.push("/home");
         router.refresh();
       } catch (err) {

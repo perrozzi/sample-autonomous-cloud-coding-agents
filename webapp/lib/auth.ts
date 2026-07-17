@@ -20,7 +20,8 @@
 "use client";
 
 /**
- * Browser-side authentication helpers using amazon-cognito-identity-js.
+ * Browser-side authentication helpers using direct fetch calls to the Cognito
+ * REST API (no SDK dependency).
  *
  * Tokens are stored in sessionStorage so they survive page refreshes within
  * the tab but are cleared when the tab is closed.  We store three keys:
@@ -73,9 +74,11 @@ export function isTokenExpired(expiry: string): boolean {
 /**
  * Signs in against the Cognito User Pool using USER_PASSWORD_AUTH.
  * Returns the token set on success, throws a descriptive Error on failure.
+ *
+ * Note: the Cognito InitiateAuth REST API only requires the ClientId, not the
+ * User Pool ID, so that parameter is intentionally absent.
  */
 export async function signIn(
-  userPoolId: string,
   clientId: string,
   region: string,
   email: string,
