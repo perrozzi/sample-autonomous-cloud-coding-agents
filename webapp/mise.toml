@@ -1,0 +1,20 @@
+min_version = "2026.2.6"
+
+[tools]
+node = "22"
+
+[tasks.install]
+description = "Install webapp npm dependencies"
+run = "npm install --legacy-peer-deps"
+
+[tasks.compile]
+description = "TypeScript type-check (no emit)"
+run = "npm run type-check"
+
+[tasks.lint]
+description = "Run ESLint via next lint"
+run = "npm run lint"
+
+[tasks.build]
+description = "Build the Next.js webapp (next build)"
+run = "npm run build"

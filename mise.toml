@@ -30,7 +30,7 @@ osv-scanner = "latest"
 "aqua:zizmorcore/zizmor" = "latest"
 
 [monorepo]
-config_roots = ["cdk", "agent", "cli", "docs"]
+config_roots = ["cdk", "agent", "cli", "docs", "webapp"]
 
 ##################
 ###### CORE ######
@@ -218,12 +218,13 @@ run = [
 # All packages run in parallel via DAG. Each resolves its own internal dependencies.
 # Agent quality runs alongside CDK/CLI/docs — no sequential bottleneck.
 [tasks.build]
-description = "Monorepo build (agent, cdk, cli, docs in parallel)"
+description = "Monorepo build (agent, cdk, cli, docs, webapp in parallel)"
 depends = [
   "//agent:quality",
   "//cdk:build",
   "//cli:build",
   "//docs:build",
+  "//webapp:build",
   ":drift-prevention"
 ]
 
