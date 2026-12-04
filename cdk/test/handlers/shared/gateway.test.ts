@@ -21,9 +21,11 @@ import type { APIGatewayProxyEvent } from 'aws-lambda';
 import {
   buildChannelMetadata,
   buildWebhookChannelMetadata,
+  extractUserGroups,
   extractUserId,
   extractWebhookContext,
   generateBranchName,
+  getHeader,
 } from '../../../src/handlers/shared/gateway';
 
 function makeEvent(overrides: Partial<APIGatewayProxyEvent> = {}): APIGatewayProxyEvent {
@@ -95,6 +97,58 @@ describe('extractUserId', () => {
     const event = makeEvent();
     event.requestContext.authorizer = { claims: { sub: 123 } };
     expect(extractUserId(event)).toBeNull();
+  });
+
+  test('extracts userId from a custom authorizer context (webhook / API-key path)', () => {
+    const event = makeEvent();
+    event.requestContext.authorizer = { userId: 'cognito+user-xyz' };
+    expect(extractUserId(event)).toBe('cognito+user-xyz');
+  });
+
+  test('prefers Cognito claims.sub over context userId when both present', () => {
+    const event = makeEvent();
+    event.requestContext.authorizer = { claims: { sub: 'from-claims' }, userId: 'from-ctx' };
+    expect(extractUserId(event)).toBe('from-claims');
+  });
+});
+
+describe('extractUserGroups', () => {
+  test('normalizes, deduplicates, and sorts Cognito group claims', () => {
+    const event = makeEvent();
+    event.requestContext.authorizer = {
+      claims: { 'cognito:groups': 'Platform,Developers Platform' },
+    };
+    expect(extractUserGroups(event)).toEqual(['Developers', 'Platform']);
+  });
+
+  test('preserves exact group names when Cognito provides the native array claim', () => {
+    const event = makeEvent();
+    event.requestContext.authorizer = {
+      claims: { 'cognito:groups': ['Platform Team', 'FinOps,Core', 'Platform Team'] },
+    };
+    expect(extractUserGroups(event)).toEqual(['FinOps,Core', 'Platform Team']);
+  });
+
+  test('returns an empty list when the claim is absent', () => {
+    expect(extractUserGroups(makeEvent())).toEqual([]);
+  });
+});
+
+describe('getHeader', () => {
+  test('finds a header whatever the casing of its name', () => {
+    expect(getHeader({ 'X-API-Key': 'k' }, 'X-API-Key')).toBe('k');
+    expect(getHeader({ 'x-api-key': 'k' }, 'X-API-Key')).toBe('k');
+    expect(getHeader({ 'X-Api-Key': 'k' }, 'X-API-Key')).toBe('k');
+    expect(getHeader({ 'X-API-KEY': 'k' }, 'x-api-key')).toBe('k');
+  });
+
+  test('does not match a different header', () => {
+    expect(getHeader({ 'X-API-Key-Id': 'other', 'Accept': '*/*' }, 'X-API-Key')).toBeUndefined();
+  });
+
+  test('returns undefined when the event has no headers', () => {
+    expect(getHeader({}, 'X-API-Key')).toBeUndefined();
+    expect(getHeader(null, 'X-API-Key')).toBeUndefined();
   });
 });
 

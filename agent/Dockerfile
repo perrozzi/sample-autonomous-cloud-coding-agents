@@ -1,18 +1,41 @@
 ARG TARGETPLATFORM=linux/arm64
-ARG GH_VERSION=2.93.0
+ARG GH_VERSION=2.103.3
+# SHA-256 of gh_${GH_VERSION}_linux_<arch>.tar.gz, copied from the release's
+# gh_${GH_VERSION}_checksums.txt. Bump these with GH_VERSION.
+ARG GH_SHA256_AMD64=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
+ARG GH_SHA256_ARM64=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63
 
-FROM --platform=$TARGETPLATFORM jdxcode/mise:latest AS mise
+# Every external image is pinned by DIGEST, not by tag.
+#
+# A tag is a moving pointer. When one moves, the layer that copies from it changes,
+# and so does every layer built after it — here that is the ~400 MB apt install, the
+# node install, and the dependency sync. The image is then rebuilt and re-pushed in
+# full for a commit that touched only, say, a doc. That is slow everywhere and
+# painful on a modest uplink, and it also means two builds of the same commit can
+# produce different images, which is the more serious half of the problem.
+#
+# `mise:latest` was the worst case: a tag with no version at all, republished
+# whenever upstream feels like it. Pinning is what makes a rebuild depend on OUR
+# changes rather than on upstream's release schedule. The mise stage names a
+# release for the same reason: `latest` beside a digest does not say which
+# release the digest is, and its age cannot be checked against the cooldown.
+#
+# Each digest is a multi-platform index, so `--platform=$TARGETPLATFORM` still
+# selects the right architecture — verified to include linux/arm64.
+#
+# To bump: `docker buildx imagetools inspect <image>:<tag>` and copy the Digest.
+# Keep the tag alongside the digest; it documents what the digest is meant to be.
+FROM --platform=$TARGETPLATFORM jdxcode/mise:2026.11.6@sha256:d4de1845114f6d73e90e15f7642885f74f3ca93074491038a2b9c43e4b897f21 AS mise
+# uv, as a stage: a `COPY --from=<registry image>` takes the image for the platform the
+# build targets, which without `--platform` is the host's and on an x86-64 host is not this
+# image's (#1112). As a FROM line Dependabot bumps it; agent-image-pins.test.ts requires its
+# tag to equal the `uv` version of mise.toml and agent/mise.toml, so bump the three together.
+FROM --platform=$TARGETPLATFORM ghcr.io/astral-sh/uv:0.13.7@sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490 AS uv
 
-# Build gh with a patched Go toolchain; upstream packages can lag Go CVE fixes.
-FROM --platform=$TARGETPLATFORM golang:1.26.3-bookworm AS gh-builder
-ARG GH_VERSION
-RUN GOPROXY=direct GOBIN=/out go install "github.com/cli/cli/v2/cmd/gh@v${GH_VERSION}"
-
-FROM --platform=$TARGETPLATFORM python:3.13-slim@sha256:dc1546eefcbe8caaa1f004f16ab76b204b5e1dbd58ff81b899f21cd40541232f
+FROM --platform=$TARGETPLATFORM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
 
 # Install mise (polyglot dev tool manager)
 COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
-COPY --from=gh-builder /out/gh /usr/local/bin/gh
 
 # Install system dependencies in multiple layers:
 #   - Node.js 24 LTS (required by Claude Code CLI)
@@ -37,6 +60,30 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
+# GitHub CLI from the official release, checked against the SHA-256 pinned above.
+# A build from source needs proxy.golang.org: github.com/microsoft/dev-tunnels
+# v0.2.0 has no Go tags left, and many corporate networks block the proxy (#1077).
+ARG GH_VERSION
+ARG GH_SHA256_AMD64
+ARG GH_SHA256_ARM64
+# The archive is chosen by the architecture of this image (dpkg), not by TARGETARCH:
+# without `--platform` that is the build host's, and an x86-64 host then installs an
+# x86-64 gh into the arm64 image, where `gh --version` below still passes (#1112).
+RUN set -eu; \
+    image_arch="$(dpkg --print-architecture)"; \
+    case "${image_arch}" in \
+        amd64) arch=amd64; sum="${GH_SHA256_AMD64}" ;; \
+        arm64) arch=arm64; sum="${GH_SHA256_ARM64}" ;; \
+        *) echo "no pinned gh checksum for ${image_arch}" >&2; exit 1 ;; \
+    esac; \
+    archive="gh_${GH_VERSION}_linux_${arch}.tar.gz"; \
+    curl -fsSLo "/tmp/${archive}" "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${archive}"; \
+    echo "${sum}  /tmp/${archive}" | sha256sum -c -; \
+    tar -xzf "/tmp/${archive}" -C /tmp; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${arch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf "/tmp/${archive}" "/tmp/gh_${GH_VERSION}_linux_${arch}"; \
+    gh --version
+
 # Node.js 24 LTS (https://nodejs.org/en/about/previous-releases)
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
     apt-get update && \
@@ -44,15 +91,75 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
+# Enable Corepack so ``yarn`` / ``pnpm`` resolve out of the box. Many target
+# repos (including ABCA itself) drive installs with ``yarn install`` via their
+# build command; without this, ``yarn`` is "command not found" (exit 127) and
+# the build-verification GATE runs inert — a green build is reported for a repo
+# we never actually built (live-caught 2026-06-29 dogfooding ABCA-on-ABCA: the
+# agent had to hand-build a ``~/bin/yarn`` shim every run). Corepack ships with
+# Node 24; ``enable`` installs the yarn/pnpm shims onto PATH.
+RUN corepack enable && corepack prepare yarn@stable --activate || corepack enable
+
+# pip of the base image (26.2.2) vendors urllib3 2.7.0 and msgpack 1.1.2, which
+# the image scan reports as HIGH (CVE-2026-97687, CVE-2026-97689,
+# CVE-2026-114613, GHSA-6v7p-g79w-8964); pip 26.3 vendors the fixed releases.
+# Delete this line when the base image ships pip 26.3 or later.
+RUN python -m pip install --no-cache-dir --root-user-action=ignore pip==26.3
+
 # Install Claude Code CLI (the Python SDK requires this binary)
 # Then update known vulnerable transitive packages where fixed versions exist.
+# Pinned 2.1.319 to match the CLI bundled by claude-agent-sdk 0.2.179 (see
+# agent/pyproject.toml) — the SDK and the on-PATH CLI must agree on the control
+# protocol. The Claude 5.5 models the platform defaults to (#953) are rejected
+# by CLI builds older than 2.1.280 ("does not support this model"), so this pin
+# is also what makes the default model invocable at all. It also keeps the
+# awsCredentialExport behavior #215 needs (present since 2.1.176): returned
+# creds are cached until 5 min before the JSON's `Expiration`, so an
+# 8 h task re-assumes the 1 h-capped SessionRole before expiry. Older builds
+# only refreshed hourly on a timer, racing the role-chaining cap.
+# claude-code@2.1.x ships an error-shim at bin/claude.exe that its postinstall
+# (install.cjs) replaces with the platform-native ELF binary. That postinstall
+# can silently fall back (leaving the shim in place) — the shim then dies at
+# runtime with "Exec format error: 'claude'" even though the native binary is
+# present as an optional dep, just never wired up. Re-run install.cjs explicitly
+# after the install so the native binary is placed at build time, and hard-verify
+# it exec's (``claude --version`` fails the build if the shim is still on PATH).
 RUN npm install -g npm@latest && \
-    npm install -g @anthropic-ai/claude-code@2.1.142 && \
+    npm install -g @anthropic-ai/claude-code@2.1.319 && \
     CLAUDE_NPM_ROOT="$(npm root -g)/@anthropic-ai/claude-code" && \
-    npm --prefix "${CLAUDE_NPM_ROOT}" update tar minimatch glob cross-spawn picomatch
+    npm --prefix "${CLAUDE_NPM_ROOT}" update tar minimatch glob cross-spawn picomatch && \
+    node "${CLAUDE_NPM_ROOT}/install.cjs" && \
+    claude --version
 
-# Install uv (fast Python package manager) — pinned for reproducibility
-COPY --from=ghcr.io/astral-sh/uv:0.11.14 /uv /usr/local/bin/uv
+# Install uv (fast Python package manager) from the `uv` stage at the top of the file,
+# where it is pinned by digest and to this image's platform. This COPY sits above the
+# dependency sync, so a silent move of that pin invalidates it.
+COPY --from=uv /uv /usr/local/bin/uv
+
+# Safety net for the two installs above and for whatever is added later: gh and uv must be
+# in /usr/local/bin, and every binary there must be built for the image's own architecture. Running a binary here
+# proves nothing, since a host of the other architecture executes it natively (that is how
+# an x86-64 gh passed `gh --version` in an arm64 image, #1112). So compare the ELF machine
+# field (bytes 18-19) of each with that of the image's own shell.
+RUN set -eu; \
+    want="$(od -An -tx1 -j18 -N2 "$(readlink -f /bin/sh)" | tr -d ' \n')"; \
+    [ -n "$want" ] || { echo "cannot read the ELF header of /bin/sh (is od installed?)" >&2; exit 1; }; \
+    for f in /usr/local/bin/gh /usr/local/bin/uv; do \
+        [ -f "$f" ] || { echo "$f is not there: point this check at where it is installed" >&2; exit 1; }; \
+    done; \
+    checked=0; \
+    for f in /usr/local/bin/*; do \
+        f="$(readlink -f "$f")"; \
+        [ -f "$f" ] || continue; \
+        [ "$(od -An -tx1 -N4 "$f" | tr -d ' \n')" = "7f454c46" ] || continue; \
+        got="$(od -An -tx1 -j18 -N2 "$f" | tr -d ' \n')"; \
+        if [ "$got" != "$want" ]; then \
+            echo "$f is built for another architecture (ELF machine $got, image $want)" >&2; \
+            exit 1; \
+        fi; \
+        checked=$((checked + 1)); \
+    done; \
+    [ "$checked" -gt 0 ] || { echo "found no ELF binary in /usr/local/bin to check" >&2; exit 1; }
 
 # Install Python dependencies via uv. Build context is repo root (set in
 # ``cdk/src/stacks/agent.ts``) so source paths are prefixed with ``agent/``.
@@ -81,7 +188,15 @@ COPY contracts/ /app/contracts/
 # ``WorkflowValidationError: workflow '...' not found at /app/workflows/...``.
 COPY agent/workflows/ /app/workflows/
 COPY agent/prepare-commit-msg.sh /app/
-COPY agent/test_sdk_smoke.py agent/test_subprocess_threading.py /app/
+# Claude Code managed settings (#215). The highest-precedence settings layer —
+# loaded regardless of setting_sources and unoverridable by the untrusted cloned
+# repo's project .claude/settings.json. Carries awsCredentialExport so Bedrock
+# calls use session-tagged credentials for cost attribution. For MicroVM workers,
+# the helper returns no exported keys: the parent's scoped container provider
+# handles renewal without Claude's stale awsCredentialExport cache.
+# Placing awsCredentialExport (an arbitrary command) anywhere the target repo
+# can influence would be RCE with the compute role, so it lives ONLY here.
+COPY agent/managed-settings.json /etc/claude-code/managed-settings.json
 
 # Create non-root user (Claude Code CLI refuses bypassPermissions as root)
 RUN useradd -m -s /bin/bash agent && \
@@ -92,6 +207,23 @@ USER agent
 ENV PATH="/app/.venv/bin:/home/agent/.local/share/mise/shims:/home/agent/.local/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     MISE_YES=1
+
+# The server starts under `opentelemetry-instrument` (CMD below), which loads every
+# installed OpenTelemetry instrumentation. Those of `requests` and `urllib3` copy
+# the trace context and the task's correlation baggage (session id, user id,
+# repository) into the headers of every request they send, also to hosts outside
+# the platform: the agent calls Linear and Atlassian with `requests`. The AWS
+# distro switches the two off only in its agent observability mode
+# (AGENT_OBSERVABILITY_ENABLED=true). No backend of this repository sets that flag,
+# so without this line the Lambda MicroVM backend and a local `run.sh --server` load
+# both, and AgentCore does unless the service sets the flag itself.
+#
+# An explicit value replaces the list the distro applies in that mode, so this is
+# that list, whole: a runtime that sets the flag loads what it loaded before.
+# boto3 and the tool gateway client are not in it and stay instrumented.
+# agent/tests/test_image_instrumentation.py fails when the list loses `requests`
+# or `urllib3`, or is no longer the list of the pinned aws-opentelemetry-distro.
+ENV OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="http,sqlalchemy,psycopg2,pymysql,sqlite3,aiopg,asyncpg,mysql_connector,urllib3,requests,system_metrics,google-genai,jinja2"
 
 WORKDIR /workspace
 

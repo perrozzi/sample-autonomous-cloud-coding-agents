@@ -1,136 +1,118 @@
 # AGENTS.md
 
-This file provides context for AI coding assistants (Kiro, Cursor, GitHub Copilot, Claude Code, etc.) working with this repository.
+Context for AI coding assistants (Cursor, Claude Code, GitHub Copilot, etc.) working in this repository.
+
+**Progressive disclosure:** Read this file first, then the package guide for the tree you are editing — [`cdk/AGENTS.md`](./cdk/AGENTS.md), [`cli/AGENTS.md`](./cli/AGENTS.md), [`web/AGENTS.md`](./web/AGENTS.md), [`agent/AGENTS.md`](./agent/AGENTS.md), or [`docs/AGENTS.md`](./docs/AGENTS.md).
 
 ## Your role
 
-You are an **AWS CDK (Cloud Development Kit) and TypeScript** expert. This project is **ABCA (Autonomous Background Coding Agents on AWS)**: a self-hosted platform where users create background coding agents, submit coding tasks, and the agents work autonomously in isolated cloud environments — cloning repos, writing code, running tests, and opening pull requests for review. The codebase is CDK infrastructure (TypeScript) plus Python agent code that runs inside the compute environment.
+You are an **ABCA (Autonomous Background Coding Agents on AWS)** contributor: AWS CDK (TypeScript), Python agent runtime, CLI, and docs. Users submit coding tasks; agents work autonomously in isolated cloud environments and open pull requests for review.
 
-## Project knowledge
+Deeper design: [Developer guide](./docs/guides/DEVELOPER_GUIDE.md), [Architecture](./docs/design/ARCHITECTURE.md), [Orchestrator](./docs/design/ORCHESTRATOR.md).
 
-To get started and understand the developer flow, follow the [Developer guide](./docs/guides/DEVELOPER_GUIDE.md). For architecture and design, see [docs/design/](./docs/design/ARCHITECTURE.md). Task lifecycle and handler contracts are summarized in [Orchestrator design](./docs/design/ORCHESTRATOR.md) (including **API and agent contracts**).
+## Commands (run these)
 
-### Where to make changes
+```bash
+mise run install          # yarn workspaces + agent Python (uv)
+mise run build            # agent quality + cdk, cli, web and docs builds + Forge tests + drift and file-hygiene checks (parallel)
+mise run lint             # lint + type checks of agent, cdk, cli and web, plus the agent's dead-code check; rewrites nothing (what ABCA agents run by default)
+mise run check:fast       # lint + drift-prevention (drift and file-hygiene checks), no test run; not check-only: it fixes trailing whitespace and final newlines and regenerates the command stubs
+mise run security         # secrets, deps, sast, grype, retire, gh-actions, shell scripts (check:shell), agent
+mise run hooks:install    # prek git hooks (also runs at end of install)
+mise run hooks:run        # pre-commit + pre-push locally
+mise run test:integration # emulator-backed tests of cdk, cli and agent (needs Docker, no AWS account; not part of build)
+```
 
-Use this routing before editing so the right package and tests get updated:
+Security subtasks: `mise run security:secrets`, `security:sast`, `security:sast:range` (the same rule packs, reporting only the findings a branch adds: the per-PR check), `security:sast:masking`, `security:deps`, `security:retire`, `security:gh-actions`. The secret scans print the rule, file and line of each finding. A 12-digit number that reads as an AWS account id fails them, in tests and workflows too, unless it is an AWS-published placeholder (`123456789012`, `111122223333`, `444455556666`, `000000000000`) or, when it is not an account id, its line carries `gitleaks:allow -- <reason>`. Use that marker only on a line that holds no identifier, key or token: it exempts the whole line from every rule of the secret scan, not only the number. For `security:sast:masking` allowlist intentional fallbacks with an inline `nosemgrep: <rule-id> -- <reason>` comment on the flagged `return` line (or the line immediately above) — the rule anchors on the `return`, so a token placed higher does not bind.
 
-| Change | Primary location | Also update |
-|--------|------------------|-------------|
-| REST API, Lambdas, task validation, orchestration | `cdk/src/handlers/`, `cdk/src/stacks/`, `cdk/src/constructs/` | Matching tests under `cdk/test/` |
-| Shared API request/response shapes | `cdk/src/handlers/shared/types.ts` | **`cli/src/types.ts`** (must stay in sync) |
-| `bgagent` CLI commands and HTTP client | `cli/src/`, `cli/test/` | `cli/src/types.ts` if API types change |
-| Agent runtime (clone, tools, prompts, container) | `agent/src/` (`pipeline.py`, `runner.py`, `config.py`, `hooks.py`, `policy.py`, `prompts/`, Dockerfile, etc.) | `agent/tests/`, `agent/README.md` for env/PAT |
-| Agent progress events (written to `TaskEventsTable` from the MicroVM; read by `bgagent watch`) | `agent/src/progress_writer.py`, `agent/src/pipeline.py` and `agent/src/runner.py` (integration points) | `agent/tests/test_progress_writer.py`; `cli/src/commands/watch.ts` for the consumer side |
-| User-facing or design prose | `docs/guides/`, `docs/design/` | Run **`mise //docs:sync`** or **`mise //docs:build`** (do not edit `docs/src/content/docs/` by hand) |
-| Architecture decisions (ADRs) | `docs/decisions/` | Run **`mise //docs:sync`** after adding or editing an ADR |
-| Monorepo tasks, CI glue | Root `mise.toml`, `scripts/`, `.github/workflows/` | — |
+`security:sast:masking` also checks the suppression comments themselves, in every tracked file that is not Markdown and not under `.semgrep/`: workflows, Dockerfiles, shell scripts and configuration as well as source files. A line that contains the word `nosemgrep` at all — in any letter case, in a comment or in code, for any rule — must be exactly one suppression of the form `nosemgrep: <rule-id> -- <reason>`; a comment that merely mentions suppressions has to use another word. A suppression of a masking rule must also sit on a finding of that rule, or on the line directly above it: one that suppresses nothing fails the task, so delete it when the code no longer needs it.
 
-### CDK handler tests (quick map)
+Accepting a dependency or image finding that cannot be fixed yet is a maintainer's decision. Ask first. An accepted finding carries a reason and an expiry date.
 
-Colocated tests under `cdk/test/handlers/shared/` cover most shared logic:
+- For the dependency scan (`security:deps`), add an `[[IgnoredVulns]]` entry with `id`, `effectiveUntil = YYYY-MM-DD` and `reason` to the `osv-scanner.toml` in the directory of the lockfile the finding is reported for.
+- For the image scan (`mise //agent:security:image`), add a line `<id> exp:YYYY-MM-DD` to `agent/.trivyignore`, with the reason in a comment above it. A finding without a fixed version needs no entry, because the scan hides it (`--ignore-unfixed`) until a fix is published.
 
-- `validation.test.ts` — request validation
-- `preflight.test.ts` — preflight / admission checks
-- `create-task-core.test.ts` — task creation core path
-- `context-hydration.test.ts` — prompt / context assembly
-- `repo-config.test.ts`, `memory.test.ts`, `gateway.test.ts`, `response.test.ts`, `prompt-version.test.ts` — respective modules
+Say in the reason what was checked and what has to happen before the entry can go.
 
-Handler entry tests: `cdk/test/handlers/orchestrate-task.test.ts`, `create-task.test.ts`, `webhook-create-task.test.ts`. Construct wiring: `cdk/test/constructs/task-orchestrator.test.ts`, `task-api.test.ts`.
+The date is the first day on which the entry no longer applies. From that day the scan fails again in the pre-push hook and in the weekly Security workflow, and the dependency scan also fails on every pull request. From 21 days before that day the weekly workflow lists the entry in its rolling issue, `Security suite needs attention`. Remove an entry as soon as the fix can be taken; renew it only with a reason that is still true.
 
-### Common mistakes
+Package commands: [cdk/AGENTS.md](./cdk/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md), [web/AGENTS.md](./web/AGENTS.md), [agent/AGENTS.md](./agent/AGENTS.md), [docs/AGENTS.md](./docs/AGENTS.md).
 
-- **Starting implementation without an approved GitHub issue** — Conversational approval ("yes, do it", "go ahead", "start with X") is NOT governance approval. The correct sequence is: create a GitHub issue with acceptance criteria → get the `approved` label from an admin → self-assign → comment "Starting implementation" → then begin work. Even if the user explicitly directs the work in conversation, create the durable artifact (issue) first. See [ADR-003](./docs/decisions/ADR-003-contribution-governance.md).
-- **Creating branches without an issue reference** — Branch names must follow the pattern `(feat|fix|chore|docs)/<issue-number>-short-description`. A branch without an issue number is unauthorized work. Example: `feat/148-operational-knowledge-stack`.
-- Editing **`docs/src/content/docs/`** instead of **`docs/guides/`** or **`docs/design/`** — content is generated; sync from sources.
-- Adding or editing files in **`docs/design/`** or **`docs/guides/`** without running **`cd docs && node scripts/sync-starlight.mjs`** — CI will reject ("Fail build on mutation") because the Starlight mirror files in `docs/src/content/docs/` are stale. Always commit the regenerated mirrors alongside source changes.
-- Changing **`cdk/.../types.ts`** without updating **`cli/src/types.ts`** — CLI and API drift.
-- Running raw **`jest`/`tsc`/`cdk`** from muscle memory — prefer **`mise //cdk:test`**, **`mise //cdk:compile`**, **`mise //cdk:synth`** (see [Commands you can use](#commands-you-can-use)).
-- **Bundling Lambda assets in CDK unit tests** — `Template.fromStack()` triggers a full synth that bundles every `NodejsFunction` via esbuild (~28s for `AgentStack`). Unit tests assert on CloudFormation structure, not bundled code, so for those assertions it is overhead — plus a smoke-test of Lambda `entry` resolution and handler compilation that unit tests intentionally cede to the `agent/` build (a broken entry path or handler TS error stops surfacing at `Template.fromStack()` and instead fails at real synth/deploy or in the `agent/` build). The `cdk/` Jest config disables it globally via `test/setup/disable-bundling.ts` (sets `aws:cdk:bundling-stacks: []` in `CDK_CONTEXT_JSON`), which a bare `new App()` picks up automatically. This does not stop tests from synthesizing — `Template.fromStack()` still runs a full synth; it only skips the esbuild step. **Do not re-enable bundling** in a test unless you are specifically asserting on the bundled-asset output (hash / S3 key) — and if you must, opt out narrowly via that test's `App` `postCliContext` (e.g. `new App({ postCliContext: { 'aws:cdk:bundling-stacks': ['**'] } })`), not globally. Note that constructor `context` does **not** work for this key: CDK overwrites it with `CDK_CONTEXT_JSON`, so only `postCliContext` (applied last) overrides the global disable. Minimize full-stack synths regardless: synthesize each distinct stack config once in `beforeAll` and assert against the cached `Template`. See #366.
-- **`MISE_EXPERIMENTAL=1`** — required for namespaced tasks like **`mise //cdk:build`** (see [CONTRIBUTING.md](./CONTRIBUTING.md)).
-- **`mise run build`** builds **`//agent:quality`** alongside **`//cdk:build`** (the deployed image bundles **`agent/`**, so agent quality is part of the build) — these run as parallel `depends`, not in a fixed order; agent changes belong in the **`agent/`** tree.
-- **`prek install`** fails if Git **`core.hooksPath`** is set — another hook manager owns hooks; see [CONTRIBUTING.md](./CONTRIBUTING.md).
-- **Editing on `main` directly** — ALWAYS create a worktree with a feature branch for changes, even trivial ones. Main should stay clean; all work flows through worktree → branch → PR → merge.
-- **Git worktrees** — Always **`git fetch origin main`** before creating a new worktree to ensure you branch from the latest remote state. `node_modules/` and `agent/.venv/` are per-tree (not shared). Run **`mise run install`** in each new worktree before building. All CDK path references (`__dirname`-relative) and mise `config_roots` resolve correctly without extra setup.
-- **Bumping Cedar engines in isolation** — `cedarpy` (Python, `agent/pyproject.toml`) and `@cedar-policy/cedar-wasm` (TypeScript, `cdk/package.json`) are two language bindings over the same Cedar Rust core. They MUST move together; even patch-version drift between bindings can yield divergent `(decision, matching_rule_ids)` on the same `(policy, input)` — invisible to per-side unit tests, caught (only) by `contracts/cedar-parity/` golden fixtures in CI. If you bump one engine you MUST bump the other to a tested-compatible version AND refresh the parity fixtures in the same commit. Both pins are EXACT (no `^`/`~`). See `docs/design/CEDAR_HITL_GATES.md` §15.6 (decision #23) and the parity-contract banner in `mise.toml`. **DO NOT** accept upstream's "Update branch" or auto-merge suggestions on cedarpy without verifying parity with cedar-wasm.
+Run `mise tasks --all` for the full list. Prefer mise tasks over raw `jest`, `tsc`, or `cdk` for full suites; package guides show targeted `npx jest` / `uv run pytest` for single files.
 
-### Tech stack
+## Git workflow
 
-- **Language / runtime** — TypeScript (Node 20.x–24.x), Python 3.9+ (agent code in `agent/`)
-- **Infrastructure** — AWS CDK v2 (awscdk), CDK constructs v10.x
-- **CDK / AWS** — `@aws-cdk/aws-bedrock-alpha`, `@aws-cdk/aws-bedrock-agentcore-alpha`, `cdk-nag`
-- **Tooling** — [mise](https://mise.jdx.dev/) for monorepo task orchestration and tool versions; Yarn workspaces; ESLint (with cdklabs, jsdoc, jest, license-header plugins); Jest for tests
-- **Generated files** — Docs site content under `docs/src/content/docs/` is synced from source guides/design files via `docs/scripts/sync-starlight.mjs`
+```
+approved issue → git fetch origin main → worktree → branch → implement → local checks → PR
+```
 
-### Repository structure
+Branch names: `(feat|fix|chore|docs)/<issue-number>-short-description` (e.g. `docs/191-agents-md-split`).
 
-- **`mise.toml`** (root) — Monorepo mise config: **`config_roots`** `cdk`, `agent`, `cli`, `docs`; tasks **`install`**, **`build`**, etc. Package-level **`mise.toml`** files live under those directories.
-- **`scripts/`** (root) — Optional cross-package helpers; **`scripts/ci-build.sh`** runs the full monorepo build (same as CI).
-- **`cdk/`** — CDK app package (`@abca/cdk`): `cdk/src/`, `cdk/test/`, `cdk/cdk.json`, `cdk/tsconfig.json`, `cdk/tsconfig.dev.json`, and `cdk/eslint.config.mjs` (ESLint flat config; `cli/` uses `cli/eslint.config.mjs`).
-- **`cli/`** — `@backgroundagent/cli` — CLI tool for interacting with the deployed REST API (see below).
-- **`agent/`** — Python code that runs inside the agent compute environment (entrypoint, server, system prompt, Dockerfile, requirements). The system prompt is refactored into `agent/prompts/` with a shared base template and per-task-type workflow variants (`new_task`, `pr_iteration`, `pr_review`).
-- **`docs/`** — Authoritative Markdown in `guides/` (developer, user, roadmap, prompt) and `design/`; assets in `diagrams/`, `imgs/`. The Starlight docs site lives here (`astro.config.mjs`, `package.json`); `src/content/docs/` is refreshed via `docs/scripts/sync-starlight.mjs`.
-- **`CONTRIBUTING.md`** — Contribution guidelines at the repository root.
-- **`package.json`** (root), **`yarn.lock`** — Yarn workspace root (minimal manifest); dependencies live in **`cdk/`**, **`cli/`**, and **`docs/`** package manifests.
+**After merging `main` into your branch:**
 
-### CLI package (`cli/`)
+1. `mise //cdk:eslint`, `mise //cli:eslint` and `mise //web:eslint` (all use `--fix`)
+2. Commit any auto-fixes (CI "Fail build on mutation" rejects uncommitted lint output)
+3. `mise run build`
 
-The `@backgroundagent/cli` package provides the `bgagent` executable for submitting and managing tasks through the deployed REST API with Cognito authentication.
+**Worktrees:** `node_modules/` and `agent/.venv/` are per-tree. Run `mise run install` in each new worktree.
 
-**Structure:**
+## Where to make changes
 
-- `src/bin/bgagent.ts` — Entry point (`#!/usr/bin/env node`, commander program setup)
-- `src/commands/` — One file per command: `configure`, `login`, `submit`, `list`, `status`, `cancel`, `events`
-- `src/api-client.ts` — HTTP client wrapping `fetch` with auth header injection
-- `src/auth.ts` — Cognito login, token caching (`~/.bgagent/credentials.json`), auto-refresh
-- `src/config.ts` — Read/write `~/.bgagent/config.json`
-- `src/types.ts` — API request/response types (mirrored from `cdk/src/handlers/shared/types.ts`), including `workflow_ref` / `ResolvedWorkflow` (workflow ids like `coding/new-task-v1`, `coding/pr-iteration-v1`, `coding/pr-review-v1`; replaced the former `TaskType` enum, #248)
-- `src/format.ts` — Output formatting (table, detail view, JSON)
-- `src/debug.ts` — Verbose/debug logging (`--verbose` flag)
-- `src/errors.ts` — `CliError` and `ApiError` classes
-- `test/` — Jest tests for all modules
-
-**Key conventions:**
-
-- The `no-console` ESLint rule is disabled for CLI source files (console output is the product).
-- Runtime deps (`commander`, `@aws-sdk/client-cognito-identity-provider`) are declared in `cli/package.json`.
-- The CLI build is run via `mise //cli:build` (or `cd cli && mise run build`), and included in root `mise run build`.
-- The API URL from the `ApiUrl` stack output already includes the stage name (`/v1/`), so the CLI appends only resource paths (`/tasks`, `/tasks/{id}`, etc.).
-
-## Commands you can use
-
-Run `mise tasks --all` (with `MISE_EXPERIMENTAL=1`) for the full list. Common commands:
-
-- **`mise run install`** — One **`yarn install`** at the repo root for all Yarn workspaces (**`cdk`**, **`cli`**, **`docs`**), then **`mise run install`** in **`agent/`** for Python (uv).
-- **`mise run build`** — Runs **`//agent:quality`** (agent is bundled by CDK), **`//cdk:build`**, **`//cli:build`**, and **`//docs:build`** as parallel `depends` (DAG-scheduled, no fixed order), plus the drift-prevention checks.
-- **`mise //cdk:compile`** — Compile CDK TypeScript.
-- **`mise //cdk:test`** — Run CDK Jest tests.
-- **`mise //cdk:synth`** — Synthesize CDK app to `cdk/cdk.out/`.
-- **`mise //cdk:deploy`** — Deploy the CDK stack to the current AWS account.
-- **`mise //cdk:destroy`** — Destroy the deployed CDK stack.
-- **`mise //cdk:diff`** — Diff deployed stack vs. current code.
-- **`mise //cli:build`** — Build CLI package.
-- **`mise //docs:build`** — Sync and build docs site.
-- **`mise run security:secrets`** — Gitleaks at repo root.
-- **`mise run security:sast`** — Semgrep on the repo (root; includes **`agent/`** Python among paths).
-- **`mise run security:sast:masking`** — Custom semgrep rules for silent-success masking (`catch`/`except` returning empty defaults, AI004). Blocking; emits SARIF to `test-reports/`. Allowlist intentional fallbacks with an inline justified `nosemgrep: <rule-id> -- <reason>` comment.
-- **`mise run security:deps`** — OSV Scanner on **`yarn.lock`** (all JS workspaces) and **`agent/uv.lock`**.
-- **`mise run security`** — Runs **`security:secrets`**, **`security:deps`**, **`security:sast`**, **`security:sast:masking`**, **`security:grype`**, **`security:retire`**, **`security:gh-actions`**, and **`//agent:security`**.
-- **`mise run security:retire`** — Retire.js on CDK, CLI, and docs packages.
-- **`mise run security:gh-actions`** — Static analysis of GitHub Actions under **`.github/`** ([zizmor](https://github.com/zizmorcore/zizmor)).
-- **`mise run hooks:install`** — Re-install **[prek](https://github.com/j178/prek)** git hooks (also run automatically at the end of **`mise run install`** inside a Git checkout). See [CONTRIBUTING.md](./CONTRIBUTING.md) if `core.hooksPath` blocks install.
-- **`mise run hooks:run`** — Run the same **pre-commit** and **pre-push** hook stages on all files (local verification).
-
-Use these instead of running `tsc`, `jest`, or `cdk` directly when possible, so the project's scripts and config stay consistent.
-
-To build or test only the CLI subproject:
-
-- **`cd cli && mise run build`** — Full CLI build (compile, test, lint).
-- **`cd cli && mise run test`** — Run CLI tests only.
-- **`cd cli && mise run compile`** — Compile CLI TypeScript only.
+| Change | Primary location | Also update | Package guide |
+|--------|------------------|-------------|---------------|
+| REST API, Lambdas, orchestration | `cdk/src/handlers/`, `cdk/src/stacks/`, `cdk/src/constructs/` | `cdk/test/` | [cdk/AGENTS.md](./cdk/AGENTS.md) |
+| Shared API types | `cdk/src/handlers/shared/types.ts` | **`cli/src/types.ts`**, `web/src/core/api/types.ts` — `mise run check:types-sync` fails when either mirror drifts | [cdk/AGENTS.md](./cdk/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md), [web/AGENTS.md](./web/AGENTS.md) |
+| `bgagent` CLI | `cli/src/`, `cli/test/` | `cli/src/types.ts` if API changes | [cli/AGENTS.md](./cli/AGENTS.md) |
+| Operator web console | `web/src/`, `web/test/` | `web/src/core/api/types.ts` if API changes | [web/AGENTS.md](./web/AGENTS.md) |
+| Agent runtime | `agent/src/` | `agent/tests/`, `agent/README.md` | [agent/AGENTS.md](./agent/AGENTS.md) |
+| Progress events | `agent/src/progress_writer.py`, `agent/src/pipeline.py`, `agent/src/runner.py` | `agent/tests/test_progress_writer.py`; `cli/src/commands/watch.ts` | [agent/AGENTS.md](./agent/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md) |
+| Scoreboard numbers | `cdk/src/handlers/shared/scoreboard.ts` | `cdk/src/handlers/shared/types.ts` + its mirrors `web/src/core/api/types.ts` and `cli/src/types.ts` (`ScoreboardPeriod`), `web/src/core/util/scoreboard.ts` (the page's tiles), `cli/src/scoreboard.ts` (the rows of `bgagent stats`), `docs/design/OBSERVABILITY.md` (the definitions table), `docs/design/API_CONTRACT.md` (the field table and the example) | [cdk/AGENTS.md](./cdk/AGENTS.md), [web/AGENTS.md](./web/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md) |
+| Pull-request outcomes (the hourly read of GitHub) | `cdk/src/handlers/shared/pr-outcome.ts` (the read, the candidates, the writes), `cdk/src/handlers/sweep-pr-outcomes.ts` (the run, its stops, the `pr_outcome_recorded` event), `cdk/src/constructs/pr-outcome-sweep.ts` | `cdk/src/handlers/shared/scoreboard.ts` (`prFollowed`: who is followed, and the facts of a followed pull request; the row above when a number changes), `web/src/core/util/activity.ts` (`pullRequestEnd`: the event in a task's activity and banner), `docs/design/OBSERVABILITY.md` ("Pull-request outcomes": the stops, the summary line and the log lines) | [cdk/AGENTS.md](./cdk/AGENTS.md), [web/AGENTS.md](./web/AGENTS.md) |
+| Emulator-backed integration tests (ADR-013 Tier 2a) | `cdk/test/emulator/`, `cli/test/emulator/`, `agent/tests_emulator/`; tooling in `scripts/aws-emulator/` | [scripts/aws-emulator/README.md](./scripts/aws-emulator/README.md) when a rule or a known difference from AWS changes; run with `mise run test:integration` | [cdk/AGENTS.md](./cdk/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md), [agent/AGENTS.md](./agent/AGENTS.md) |
+| User-facing / design prose | `docs/guides/`, `docs/design/` | `mise //docs:sync` | [docs/AGENTS.md](./docs/AGENTS.md) |
+| ADRs | `docs/decisions/` | `mise //docs:sync` | [docs/AGENTS.md](./docs/AGENTS.md) |
+| Deployment profiles / regional capabilities | `cdk/src/deployment/`, `contracts/deployment-capabilities.json` | **`cli/src/deployment-capabilities.ts`**, `cli/src/deployment-profile.ts`, `docs/guides/DEPLOYMENT_GUIDE.md#deployment-profiles`, `contracts/deployment-profile-vectors/` — the profile cases that the cdk and cli test suites both run | [cdk/AGENTS.md](./cdk/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md) |
+| Bootstrap policies (CloudFormation execution role), bootstrap preflight | `cdk/src/bootstrap/` | `cdk/bootstrap/` — generated: run `mise //cdk:bootstrap:generate`, never edit by hand; the golden JSON in `docs/design/DEPLOYMENT_ROLES.md`; the hash snapshot `cdk/test/bootstrap/__snapshots__/version.test.ts.snap`; `REQUIRED_BOOTSTRAP_VERSION` in `cli/src/setup-account.ts` when the bundle version moves | [cdk/AGENTS.md](./cdk/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md) |
+| Solution User-Agent (#319) | `agent/src/ua.py`, `cdk/src/handlers/shared/ua.ts`, `cli/src/ua.ts` (keep the three identical) | `contracts/ua-vectors.json` — the solution id and the sanitizer vectors that all three test suites load | [agent/AGENTS.md](./agent/AGENTS.md), [cdk/AGENTS.md](./cdk/AGENTS.md), [cli/AGENTS.md](./cli/AGENTS.md) |
+| Monorepo CI / tasks | `mise.toml`, `scripts/`, `.github/workflows/` | `cdk/test/scripts/` — the jest suites of the gate scripts; `mise run check:scripts` type-checks the `.ts` ones | — |
 
 ## Boundaries
 
-- **Generated docs (CI will reject if stale)** — Editing files in `docs/guides/`, `docs/design/`, or `CONTRIBUTING.md` requires regenerating Starlight mirrors under `docs/src/content/docs/`. Run **`cd docs && node scripts/sync-starlight.mjs`** (fast, <1 s) or **`mise //docs:sync`**, then commit the updated mirrors alongside your source changes. The pre-commit hook `docs-sync` does this automatically when prek hooks are installed, but if you bypass hooks (e.g. `--no-verify`), CI's "Fail build on mutation" step will catch it.
-- **Dependencies** — Add dependencies to the owning package `package.json` (`cdk/`, `cli/`, or `docs/`), then install via workspace/root install.
-- **Build before commit** — Run a full build (`mise run build`) when done so tests/synth/docs/security checks stay in sync. This is especially critical for docs changes — the build includes `//docs:sync` which regenerates Starlight mirrors, and CI will fail if the committed mirrors don't match what the build produces.
-- **Major changes** — Before modifying existing files in a major way (large refactors, new stacks, changing the agent contract), ask first.
+- ✅ **Always:** Use an approved GitHub issue before implementing ([ADR-003](./docs/decisions/ADR-003-contribution-governance.md)); branch from `main` via worktree; run `mise run build` before opening a PR; regenerate Starlight mirrors when editing `docs/guides/`, `docs/design/`, `docs/decisions/`, or `CONTRIBUTING.md`; add dependencies to the owning package `package.json` (`cdk/`, `cli/`, `web/`, or `docs/`)
+- ⚠️ **Ask first:** New CDK stacks or constructs, agent contract changes, new dependencies, major refactors, CI workflow edits
+- 🚫 **Never:** Edit on `main`; edit `docs/src/content/docs/` by hand; commit secrets; implement without an `approved` issue (conversational "go ahead" is not approval); run raw `jest`/`tsc`/`cdk` when a mise task exists
+
+## Common mistakes
+
+- **No approved issue** — Create issue → `approved` label → self-assign → comment "Starting implementation". See [ADR-003](./docs/decisions/ADR-003-contribution-governance.md).
+- **Branch without issue number** — Unauthorized work.
+- **Trailing whitespace, missing final newline, conflict markers, unparseable YAML or JSON** — the build checks these as well as the commit hook: `mise run check:hygiene` (part of `mise run drift-prevention`) runs the hooks `trailing-whitespace`, `end-of-file-fixer`, `check-merge-conflict`, `check-yaml` and `check-json` over all tracked files, with the exclusions of `.pre-commit-config.yaml`. The output names the failed hook and the file. The first two correct the file and fail that run: keep the change and run again. The other three change nothing: they print the line of the marker, or the parser's message.
+- **`prek install` fails** — Another hook manager owns `core.hooksPath`; see [CONTRIBUTING.md](./CONTRIBUTING.md).
+- **Dropping solution UA on a new AWS client (#319)** — every outbound AWS call carries `md/uksb-wt64nei4u6#{component}` (the `app/` segment is SDK-native via `AWS_SDK_UA_APP_ID`, set by `SolutionUaAspect`). Construct clients through the attributed factory: `cdk/src/` and `cli/src/` via `makeClient(Ctor, cfg)` / `makeDocClient(cfg)` (`cdk/src/handlers/shared/ua.ts`, `cli/src/ua.ts`); `agent/src/` via `aws_session.tenant_client`/`tenant_resource` (tenant-scoped) or `aws_session.platform_client` (unscoped, still attributed). A naked `new XxxClient({})` / `boto3.client(...)` silently loses solution attribution. In the agent, lint enforces it: ruff `TID251` fails on `boto3.client`, `boto3.resource` and any boto3 or botocore session outside `agent/src/aws_session.py` (tests are exempt). Keep the three `ua` modules (`agent/src/ua.py`, `cdk/src/handlers/shared/ua.ts`, `cli/src/ua.ts`) identical in id/wire-format/sanitization.
+- **Transitive npm pin applied in only one place** — `integrations/jira-forge-app` is a standalone npm project *outside* the yarn workspaces, so a root `package.json` `resolutions` bump does **not** reach it. Mirror the pin into `integrations/jira-forge-app/package.json` `overrides` and re-lock (`npm install --package-lock-only`). `mise run drift-prevention` (`check:transitive-pin-sync`) fails locally if they drift. See [#712](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues/712).
+- **Unused export, file or dependency** — `mise run check:deadcode` (knip over the TypeScript and JavaScript workspaces; part of `mise run drift-prevention`, so of the build) fails on any finding: zero tolerance, no baseline. Remove the unused code or dependency, drop `export` from a symbol that only its own file uses, or declare in `knip.json` a use that knip cannot see. Decide per symbol; do not bulk-apply `knip --fix`.
+- **Shell script that fails shellcheck** — `mise run check:shell` runs shellcheck over every `*.sh` file that git tracks or would add. The task is part of `mise run drift-prevention`, so of the build, and of `mise run security`, so of the push hook. The commit hook runs it when a `*.sh` file is staged. A new script that git does not ignore is checked before its first `git add`. A scratch script with a warning therefore fails the build and the push hook until it is fixed, removed or ignored. Errors and warnings fail (`--severity=warning`); `info` and `style` notes are not reported. The task reads no `.shellcheckrc` and no `SHELLCHECK_OPTS`. Fix the finding; for a false positive, put `# shellcheck disable=SC<code> # <reason>` on the line above the command.
+- **Optional feature read from context, or catalog edited in one place** — new optional modules belong in `DeploymentFeatures` (`cdk/src/deployment/features.ts`) and are gated in `AgentStack` from that selection, not with a fresh `tryGetContext`. Regional data lives in `contracts/deployment-capabilities.json`; mirror it into `cli/src/deployment-capabilities.ts` (parity test), and update `lastVerified` only when the AgentCore Regions page was checked again. The date records the last check of that page, not of the Lambda MicroVM Regions ([Regional availability](./docs/guides/DEPLOYMENT_GUIDE.md#regional-availability)). See [ADR-024](./docs/decisions/ADR-024-deployment-profiles.md).
+- **Broken link or misplaced image in Markdown** — `mise //docs:link-check` checks the relative links of every Markdown file in the repository, tracked or new (READMEs, `AGENTS.md` files and plugin skills included), and `mise //docs:build` fails on a broken link or anchor of the rendered site. An image shown in a mirrored doc must be a file in `docs/imgs/`, or `mise //docs:sync` fails. See [docs/AGENTS.md](./docs/AGENTS.md).
+- **Package-specific pitfalls** — API type drift, CDK test bundling, Cedar parity, generated docs: see package `AGENTS.md` files.
+
+## Tech stack
+
+- **Node** 22 (mise) · **TypeScript** 6.x · **Python** ≥3.13 (agent, uv)
+- **TypeScript compiler checks** (cdk, cli, web; `src/` and `test/`) — `strict`, plus `noImplicitOverride` (a member that overrides one of its base class needs the `override` modifier) and `noFallthroughCasesInSwitch`; unreachable code and unused labels are errors
+- **AWS CDK** `aws-cdk-lib` 2.x · `@aws-cdk/aws-bedrock-alpha`, `@aws-cdk/aws-bedrock-agentcore-alpha`, `cdk-nag`
+- **Test / lint** — Jest 30 (cdk, cli), Vitest (web), ESLint flat config (`cdk/eslint.config.mjs`, `cli/eslint.config.mjs`, `web/eslint.config.mjs`), Ruff (agent)
+- **Cedar** — `@cedar-policy/cedar-wasm` 4.12.0 (cdk) + `cedarpy==4.12.2` (agent); must bump together, with `contracts/cedar-parity/engines/versions.json`, which names the pair (`cdk/test/constructs/cedar-wasm-layer.test.ts` fails on any other pin)
+- **Tooling** — mise, Yarn workspaces, prek hooks, Starlight docs sync
+
+## Repository structure
+
+| Path | Role |
+|------|------|
+| `cdk/` | CDK app (`@abca/cdk`) — [cdk/AGENTS.md](./cdk/AGENTS.md) |
+| `cli/` | `bgagent` CLI — [cli/AGENTS.md](./cli/AGENTS.md) |
+| `web/` | Operator console (React + Cloudscape) — [web/AGENTS.md](./web/AGENTS.md) |
+| `agent/` | Python runtime (bundled into CDK image) — [agent/AGENTS.md](./agent/AGENTS.md) |
+| `docs/` | Guides, design, Starlight site — [docs/AGENTS.md](./docs/AGENTS.md) |
+| `mise.toml` | Monorepo tasks; `config_roots`: cdk, agent, cli, docs, web |
+| `CONTRIBUTING.md` | Contribution guidelines |

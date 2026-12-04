@@ -17,6 +17,7 @@
  *  SOFTWARE.
  */
 
+import { TaskStatus } from '../../constructs/task-status';
 import {
   type CreateTaskRequest,
   type AttachmentType,
@@ -28,14 +29,13 @@ import {
   MAX_BUDGET_USD_MAX,
 } from './types';
 import { type WorkflowRequiredInputs } from './workflows';
-import { TaskStatus } from '../../constructs/task-status';
 
 /** Default maximum agent turns per task. */
 export const DEFAULT_MAX_TURNS = 100;
 /** Minimum allowed value for max_turns. */
-export const MIN_MAX_TURNS = 1;
+const MIN_MAX_TURNS = 1;
 /** Maximum allowed value for max_turns. */
-export const MAX_MAX_TURNS = 500;
+const MAX_MAX_TURNS = 500;
 /** Maximum allowed length for task_description. */
 export const MAX_TASK_DESCRIPTION_LENGTH = 10_000;
 
@@ -43,7 +43,9 @@ export const MAX_TASK_DESCRIPTION_LENGTH = 10_000;
 // dots (`owner/..`, `./repo`) is a path token, not a repo name — the
 // lookaheads reject those so URL/key interpolation never sees `.`/`..`.
 const REPO_PATTERN = /^(?!\.+\/)[a-zA-Z0-9._-]+\/(?!\.+$)[a-zA-Z0-9._-]+$/;
-const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+/** Longest idempotency key createTaskCore accepts; synthesized keys are sliced to fit. */
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+const IDEMPOTENCY_KEY_PATTERN = new RegExp(`^[a-zA-Z0-9_-]{1,${MAX_IDEMPOTENCY_KEY_LENGTH}}$`);
 const WEBHOOK_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,62}[a-zA-Z0-9]$/;
 // ULID format: 26 chars, Crockford Base32 alphabet (0-9, A-Z excluding I, L, O, U).
 // Matches the ``_generate_ulid`` output in ``agent/src/progress_writer.py``.
@@ -157,15 +159,18 @@ export function parseLimit(limitParam: string | undefined, defaultLimit: number,
 /**
  * Decode a base64-encoded pagination token to a DynamoDB ExclusiveStartKey.
  * @param token - the base64 pagination token.
- * @returns the decoded key object, or undefined if token is absent or invalid.
+ * @returns the decoded key object, undefined if there is no token, or null if the
+ *   token is no cursor (the caller answers 400: taken for no token, a damaged one
+ *   would restart the list at its first page).
  */
-export function decodePaginationToken(token: string | undefined): Record<string, unknown> | undefined {
+export function decodePaginationToken(token: string | undefined): Record<string, unknown> | null | undefined {
   if (!token) return undefined;
   try {
-    const json = Buffer.from(token, 'base64').toString('utf-8');
-    return JSON.parse(json) as Record<string, unknown>;
+    const key: unknown = JSON.parse(Buffer.from(token, 'base64').toString('utf-8'));
+    // DynamoDB takes nothing but an object for a start key.
+    return typeof key === 'object' && key !== null && !Array.isArray(key) ? key as Record<string, unknown> : null;
   } catch {
-    return undefined; // nosemgrep: ts-silent-success-masking -- invalid pagination token is rejected; undefined is the decode contract, not masked infra failure
+    return null; // nosemgrep: ts-silent-success-masking -- null is the answer for a token that cannot be decoded, and every caller refuses it with a 400
   }
 }
 
@@ -196,10 +201,11 @@ export function isValidUlid(value: string): boolean {
 /**
  * Validate a webhook name (2-64 characters, alphanumeric, spaces, hyphens, underscores).
  * Must start and end with an alphanumeric character.
- * @param name - the webhook name to validate.
- * @returns true if the name is valid.
+ * @param name - the raw value from the request.
+ * @returns true if the name is a string and valid.
  */
-export function isValidWebhookName(name: string): boolean {
+export function isValidWebhookName(name: unknown): boolean {
+  if (typeof name !== 'string') return false;
   if (name.length === 1) return /^[a-zA-Z0-9]$/.test(name);
   return WEBHOOK_NAME_PATTERN.test(name);
 }
@@ -252,7 +258,7 @@ export function computeTtlEpoch(retentionDays: number): number {
 }
 
 /**
- * Validate a pr_number value from a request body.
+ * Validate a pr_number or issue_number value from a request body.
  * @param value - the raw value from the request.
  * @returns the valid number, null if invalid (caller should return 400), or undefined if absent.
  */
@@ -286,7 +292,15 @@ export const MAX_TOTAL_ATTACHMENT_SIZE_BYTES = MAX_TOTAL_ATTACHMENT_SIZE_MB * 10
 /** Compile-time exhaustiveness check for AttachmentType. */
 const ATTACHMENT_TYPE_LIST = ['image', 'file', 'url'] as const satisfies readonly AttachmentType[];
 type _AssertAttachmentExhaustive = Exclude<AttachmentType, (typeof ATTACHMENT_TYPE_LIST)[number]> extends never ? true : never;
+// The ASSIGNMENT is the guard: if AttachmentType gains a member missing from
+// ATTACHMENT_TYPE_LIST, _AssertAttachmentExhaustive resolves to `never` and
+// assigning `true` is a hard compile error. (A `true as never` assertion would
+// NOT error — assertions are permitted whenever either side is assignable — so
+// it must stay an assignment.) `void` consumes the binding to satisfy
+// tsconfig noUnusedLocals, which — unlike @typescript-eslint/no-unused-vars,
+// already exempt via its ^_ varsIgnorePattern — does not honor the _ prefix.
 const _attachmentExhaustiveCheck: _AssertAttachmentExhaustive = true;
+void _attachmentExhaustiveCheck;
 const VALID_ATTACHMENT_TYPES = new Set<string>(ATTACHMENT_TYPE_LIST);
 
 /** Allowed image MIME types (PNG and JPEG only — passed directly to Bedrock). */
@@ -340,11 +354,26 @@ export function validateMagicBytes(data: Buffer, contentType: string): boolean {
     return sig.bytes.every((b, i) => data[offset + i] === b);
   }
 
-  // Text types: valid UTF-8, no null bytes in first 8 KB
+  // Text types: the WHOLE buffer must be valid, null-free UTF-8 (review #3 — an
+  // 8 KB ASCII preamble followed by binary must NOT pass; validate everything, not
+  // just a prefix). Attachments are already size-capped (MAX_ATTACHMENT_SIZE_BYTES),
+  // and this runs once at admission, so full-buffer decode is affordable.
+  //
+  // What this does and does NOT guarantee: it proves the bytes are decodable UTF-8
+  // text with no embedded NULs — enough to safely feed them to the text guardrail
+  // and store them. It does NOT prove the content is "harmless" — a valid-UTF-8
+  // SVG or HTML file labeled .txt passes (it IS text), and is then SCREENED AS TEXT
+  // by the Bedrock guardrail like any other text attachment. That's the intended
+  // contract: text is screened as text; binary (non-UTF-8 / NUL-bearing) is rejected.
   if (contentType.startsWith('text/') || contentType === 'application/json') {
-    const check = data.subarray(0, TEXT_MAGIC_BYTE_CHECK_BYTES);
-    for (let i = 0; i < check.length; i++) {
-      if (check[i] === 0) return false;
+    try {
+      // fatal:true throws on any invalid UTF-8 sequence (no U+FFFD substitution).
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
+    } catch {
+      return false; // not valid UTF-8 end-to-end → not a text attachment
+    }
+    for (let i = 0; i < data.length; i++) {
+      if (data[i] === 0) return false; // embedded NUL → binary, not text
     }
     return true;
   }
@@ -355,8 +384,31 @@ export function validateMagicBytes(data: Buffer, contentType: string): boolean {
 
 /**
  * Detect MIME type from magic bytes (for inline attachments without content_type).
+ *
+ * This is a DETECTION HEURISTIC, not a validation gate, and it deliberately
+ * keeps the cheap 8 KB prefix scan that {@link validateMagicBytes} no longer
+ * uses. The two differ on purpose:
+ *
+ *  - Here the answer is only a GUESS at what the caller probably sent, used to
+ *    fill in a missing `content_type`. Guessing `text/plain` grants nothing:
+ *    whatever this returns is handed straight to `isAllowedMimeType` and then
+ *    to `validateMagicBytes`, which re-checks the WHOLE buffer. A wrong guess
+ *    is caught one call later, so scanning more bytes here buys no safety.
+ *  - There the answer is an admission decision with nothing downstream to catch
+ *    a mistake, so it must hold for every byte.
+ *
+ * That re-check is what makes this safe, so it is load-bearing rather than
+ * incidental: `validateAttachments` deliberately runs `validateMagicBytes` on
+ * every inline attachment, DETECTED types included. It used to run only on
+ * declared ones, which left this path's 8 KB guess as the final word and let
+ * ~8 KB of ASCII followed by binary through as `text/plain`. Do not narrow that
+ * call site back to declared types only.
+ *
+ * Keep this function itself lenient: making it strict would reject attachments
+ * validation would have accepted (returning `null` instead of the correct type),
+ * turning a detection miss into a spurious rejection.
  */
-export function detectMimeTypeFromMagicBytes(data: Buffer): string | null {
+function detectMimeTypeFromMagicBytes(data: Buffer): string | null {
   for (const sig of MAGIC_BYTES) {
     if (data.length >= sig.bytes.length) {
       const offset = sig.offset ?? 0;
@@ -411,7 +463,7 @@ export function isValidFilename(filename: string): boolean {
 }
 
 /** Generate a default filename when none was provided. */
-function generateFilename(type: string, contentType: string, index: number): string {
+function generateFilename(_type: string, contentType: string, index: number): string {
   const ext = MIME_TO_EXTENSION[contentType] ?? 'bin';
   return `attachment_${index}.${ext}`;
 }
@@ -429,7 +481,7 @@ function filenameFromUrl(url: string, index: number): string {
       } catch {
         decoded = lastSegment;
       }
-      const sanitized = decoded.replace(/[^a-zA-Z0-9._\-]/g, '_');
+      const sanitized = decoded.replace(/[^a-zA-Z0-9._-]/g, '_');
       if (isValidFilename(sanitized)) {
         return sanitized;
       }
@@ -440,7 +492,16 @@ function filenameFromUrl(url: string, index: number): string {
   return `url_attachment_${index}`;
 }
 
-const MIME_TO_EXTENSION: Record<string, string> = {
+/**
+ * Canonical MIME → file-extension map for the platform-allowed attachment types.
+ * This is the single source of truth for the type↔extension relationship: other
+ * modules that need the reverse (extension → MIME, e.g. to type a generic
+ * `application/octet-stream` download) derive it from {@link EXTENSION_TO_MIME}
+ * rather than re-listing the types — so adding a supported type is a one-line
+ * change here, inherited in both directions. Keep in step with
+ * ALLOWED_IMAGE_MIME_TYPES / ALLOWED_FILE_MIME_TYPES.
+ */
+export const MIME_TO_EXTENSION: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'text/plain': 'txt',
@@ -451,6 +512,28 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   'text/x-log': 'log',
 };
 
+/**
+ * Reverse of {@link MIME_TO_EXTENSION}: file-extension → MIME, for typing a
+ * download whose HTTP content-type is generic. Derived (not hand-listed) so it
+ * can never drift from the canonical map. `jpg` → `image/jpeg` covers the common
+ * `.jpeg` alias too via the extra entry below.
+ */
+export const EXTENSION_TO_MIME: Readonly<Record<string, string>> = Object.freeze({
+  ...Object.fromEntries(Object.entries(MIME_TO_EXTENSION).map(([mime, ext]) => [ext, mime])),
+  jpeg: 'image/jpeg', // `.jpeg` is a common alias MIME_TO_EXTENSION collapses to `jpg`
+});
+
+/**
+ * Human-friendly list of supported attachment file extensions, derived from
+ * {@link EXTENSION_TO_MIME}'s KEYS (deduped, upper-cased) — e.g. "PNG, JPG, JPEG,
+ * TXT, CSV, MD, JSON, PDF, LOG". Keyed off EXTENSION_TO_MIME (not MIME_TO_EXTENSION)
+ * so the accepted `.jpeg` alias is listed too — the label is exactly the set of
+ * extensions the type-inference will actually accept. For user-facing
+ * "unsupported file type" messages, so the list can never drift from the allowlist.
+ */
+export const SUPPORTED_ATTACHMENT_EXTENSIONS_LABEL: string =
+  [...new Set(Object.keys(EXTENSION_TO_MIME))].map((e) => e.toUpperCase()).join(', ');
+
 export type AttachmentValidationResult =
   | { readonly valid: true; readonly parsed: ValidatedAttachment[] }
   | { readonly valid: false; readonly error: string };
@@ -460,11 +543,15 @@ export type AttachmentValidationResult =
  * MIME types, and filename safety. Returns a discriminated union of
  * validated attachments on success.
  */
+// eslint-disable-next-line complexity -- predates the ceiling (44 when it landed); must not grow
 export function validateAttachments(
   attachments: unknown[] | undefined,
 ): AttachmentValidationResult {
-  if (!attachments || !Array.isArray(attachments) || attachments.length === 0) {
+  if (!attachments) {
     return { valid: true, parsed: [] };
+  }
+  if (!Array.isArray(attachments)) {
+    return { valid: false, error: 'attachments must be an array' };
   }
   if (attachments.length > MAX_ATTACHMENTS_PER_TASK) {
     return { valid: false, error: `Maximum ${MAX_ATTACHMENTS_PER_TASK} attachments per task` };
@@ -475,8 +562,8 @@ export function validateAttachments(
   const parsed: ValidatedAttachment[] = [];
 
   for (const [i, att] of (attachments as Record<string, unknown>[]).entries()) {
-    // Type validation
-    if (!att.type || typeof att.type !== 'string' || !VALID_ATTACHMENT_TYPES.has(att.type)) {
+    // Type validation (an entry of null has no type either)
+    if (!att || !att.type || typeof att.type !== 'string' || !VALID_ATTACHMENT_TYPES.has(att.type)) {
       return { valid: false, error: `attachments[${i}].type must be 'image', 'file', or 'url'` };
     }
 
@@ -493,17 +580,22 @@ export function validateAttachments(
       if (!isValidHttpsUrl(att.url)) {
         return { valid: false, error: `attachments[${i}]: must be a valid HTTPS URL` };
       }
-    } else {
-      if (att.data && att.url) {
-        return { valid: false, error: `attachments[${i}]: provide data or url, not both` };
-      }
+    } else if (att.url) {
+      // Only type 'url' is fetched. Without this, an image or a file with a url and
+      // no data passed for a presigned upload that declares no size.
+      const reason = att.data ? 'provide data or url, not both' : "url is only allowed for type 'url'";
+      return { valid: false, error: `attachments[${i}]: ${reason}` };
     }
 
     // Decode inline data
     let decoded: Buffer | undefined;
 
-    if (att.data && typeof att.data === 'string') {
-      decoded = Buffer.from(att.data as string, 'base64');
+    if (att.data) {
+      // Data of another JSON type passed for a presigned upload in the same way.
+      if (typeof att.data !== 'string') {
+        return { valid: false, error: `attachments[${i}]: data must be a base64 string` };
+      }
+      decoded = Buffer.from(att.data, 'base64');
       if (decoded.length > MAX_INLINE_ATTACHMENT_SIZE_BYTES) {
         return { valid: false, error: `attachments[${i}]: inline data exceeds 500 KB limit. Use presigned upload for larger files.` };
       }
@@ -546,8 +638,14 @@ export function validateAttachments(
       return { valid: false, error: `attachments[${i}]: content_type is required for presigned uploads` };
     }
 
-    // Magic bytes check against declared content_type (for inline data with declared type)
-    if (decoded && att.content_type) {
+    // Magic-bytes check for ALL inline data, whether the type was DECLARED or
+    // DETECTED. Gating this on `att.content_type` left the detected path
+    // unvalidated, which is the weaker of the two: `detectMimeTypeFromMagicBytes`
+    // only scans an 8 KB prefix for NULs, so ~8 KB of clean ASCII followed by
+    // binary was guessed `text/plain` and admitted with no whole-buffer check —
+    // exactly the laundering `validateMagicBytes` was hardened to stop. A
+    // detected type is a GUESS and needs verifying more than a declared one does.
+    if (decoded) {
       if (!validateMagicBytes(decoded, resolvedContentType)) {
         return { valid: false, error: `attachments[${i}]: content does not match declared type` };
       }
@@ -606,4 +704,82 @@ export function validateAttachments(
   }
 
   return { valid: true, parsed };
+}
+
+// ---------------------------------------------------------------------------
+// Private and reserved addresses (SSRF guard of the attachment downloads)
+// ---------------------------------------------------------------------------
+
+/** RFC 1918 172.16.0.0/12 — second-octet bounds (inclusive). */
+const RFC1918_172_SECOND_OCTET_MIN = 16;
+const RFC1918_172_SECOND_OCTET_MAX = 31;
+
+/** RFC 6598 100.64.0.0/10 (CGN) — second-octet bounds (inclusive). */
+const RFC6598_CGN_SECOND_OCTET_MIN = 64;
+const RFC6598_CGN_SECOND_OCTET_MAX = 127;
+
+/** RFC 1918 + link-local + loopback + CGN + IPv6 equivalents + IPv4-mapped IPv6. */
+const PRIVATE_IP_RANGES = [
+  // IPv4
+  { prefix: '10.', mask: null },
+  {
+    prefix: '172.',
+    mask: (ip: string) => {
+      const second = parseInt(ip.split('.')[1], 10);
+      return second >= RFC1918_172_SECOND_OCTET_MIN && second <= RFC1918_172_SECOND_OCTET_MAX;
+    },
+  },
+  { prefix: '192.168.', mask: null },
+  { prefix: '169.254.', mask: null },
+  { prefix: '127.', mask: null },
+  { prefix: '0.', mask: null },
+  {
+    prefix: '100.',
+    mask: (ip: string) => {
+      const second = parseInt(ip.split('.')[1], 10);
+      return second >= RFC6598_CGN_SECOND_OCTET_MIN && second <= RFC6598_CGN_SECOND_OCTET_MAX; // 100.64.0.0/10 (RFC 6598)
+    },
+  },
+  // IPv6
+  { prefix: '::1', mask: null },
+  { prefix: '::', mask: (ip: string) => ip === '::' }, // Unspecified address (could route to localhost)
+  { prefix: 'fc', mask: null },
+  { prefix: 'fd', mask: null },
+  // Link-local is the whole of fe80::/10: a first group from fe80 to febf.
+  { prefix: 'fe8', mask: null },
+  { prefix: 'fe9', mask: null },
+  { prefix: 'fea', mask: null },
+  { prefix: 'feb', mask: null },
+  // IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254) — prevents SSRF bypass
+  // by attackers returning mapped addresses from DNS that embed private IPv4.
+  { prefix: '::ffff:', mask: null },
+  { prefix: '0:0:0:0:0:ffff:', mask: null },
+] as const;
+
+/**
+ * Check if an IP address belongs to a private/internal range.
+ * Returns a reason string if private, undefined if public.
+ */
+export function isPrivateIp(ip: string): string | undefined {
+  const normalized = ip.toLowerCase();
+
+  // An IPv6 address written with an IPv4 address inside (::ffff:10.0.0.1,
+  // ::10.0.0.1, 64:ff9b::10.0.0.1) is refused whatever it embeds. A resolver
+  // writes only the mapped and the deprecated compatible form this way, and
+  // neither is the address of a public host.
+  if (normalized.includes(':') && normalized.includes('.')) {
+    return `IP ${ip} is in private/reserved range`;
+  }
+
+  for (const range of PRIVATE_IP_RANGES) {
+    if (typeof range.mask === 'function') {
+      if (normalized.startsWith(range.prefix) && range.mask(normalized)) {
+        return `IP ${ip} is in private range (${range.prefix}x)`;
+      }
+    } else if (normalized.startsWith(range.prefix) || normalized === range.prefix) {
+      return `IP ${ip} is in private/reserved range`;
+    }
+  }
+
+  return undefined;
 }

@@ -17,15 +17,16 @@
  *  SOFTWARE.
  */
 
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { GetCommand } from '@aws-sdk/lib-dynamodb';
+import type { ComputeBackend } from './compute-backend';
 import { logger } from './logger';
+import { makeDocClient } from './ua';
 
 /**
  * Per-repository configuration written by the Blueprint CDK construct
  * and read at runtime by the task API gate and the orchestrator.
  */
-export type ComputeType = 'agentcore' | 'ecs';
+export type ComputeType = ComputeBackend;
 
 export interface RepoConfig {
   readonly repo: string;
@@ -37,9 +38,23 @@ export interface RepoConfig {
   readonly model_id?: string;
   readonly max_turns?: number;
   readonly max_budget_usd?: number;
+  /**
+   * Token budget of the memory context that hydration loads for this repo
+   * (#447). Written by the Blueprint construct when ``agent.memoryTokenBudget``
+   * is supplied. When absent, hydration applies the platform default.
+   */
+  readonly memory_token_budget?: number;
   readonly system_prompt_overrides?: string;
   readonly github_token_secret_arn?: string;
   readonly poll_interval_ms?: number;
+  /**
+   * Per-repo build/lint verification commands (#1 build-gate fix). The agent
+   * runs these to gate build/lint regressions before opening a PR; default to
+   * ``mise run build`` / ``mise run lint`` when unset. Set for non-mise repos
+   * (e.g. ``npm run build``) so build-regression gating actually works.
+   */
+  readonly build_command?: string;
+  readonly lint_command?: string;
   readonly egress_allowlist?: string[];
   readonly cedar_policies?: string[];
   /**
@@ -52,6 +67,18 @@ export interface RepoConfig {
    * path falls back to the platform default of 50.
    */
   readonly approval_gate_cap?: number;
+  /**
+   * Registry (#246) ``registry://`` refs for MCP servers pinned by the
+   * blueprint. Resolved by the orchestrator at task start and merged into the
+   * agent's ``.mcp.json``.
+   */
+  readonly mcp_servers?: string[];
+  /** Registry (#246) Cedar policy module refs; resolved cedar_text is merged
+   *  into the ``cedar_policies`` payload. */
+  readonly cedar_policy_modules?: string[];
+  /** Registry (#246) skill refs; resolved prompt fragments append to the
+   *  system prompt. */
+  readonly skills?: string[];
 }
 
 /**
@@ -60,13 +87,18 @@ export interface RepoConfig {
  */
 export interface BlueprintConfig {
   readonly compute_type: ComputeType;
-  readonly runtime_arn: string;
+  readonly runtime_arn?: string;
   readonly model_id?: string;
   readonly max_turns?: number;
   readonly max_budget_usd?: number;
+  /** Per-repo memory token budget (#447) surfaced from RepoConfig; hydration applies the platform default when unset. */
+  readonly memory_token_budget?: number;
   readonly system_prompt_overrides?: string;
   readonly github_token_secret_arn?: string;
   readonly poll_interval_ms?: number;
+  /** Per-repo build/lint verification commands (#1). Default mise when unset. The orchestrator threads these into the agent payload. */
+  readonly build_command?: string;
+  readonly lint_command?: string;
   readonly egress_allowlist?: string[];
   readonly cedar_policies?: string[];
   /**
@@ -77,9 +109,18 @@ export interface BlueprintConfig {
    * field is informational for the runtime path.
    */
   readonly approval_gate_cap?: number;
+  /**
+   * Registry (#246) MCP server ``registry://`` refs surfaced from RepoConfig so
+   * the orchestrator can resolve + merge them into the agent payload.
+   */
+  readonly mcp_servers?: string[];
+  /** Registry (#246) Cedar policy module refs surfaced from RepoConfig. */
+  readonly cedar_policy_modules?: string[];
+  /** Registry (#246) skill refs surfaced from RepoConfig. */
+  readonly skills?: string[];
 }
 
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const ddb = makeDocClient();
 
 /**
  * Combined result of a single RepoTable GetItem used by the submit

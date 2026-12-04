@@ -20,6 +20,7 @@
 import { App, Stack } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { GitHubScreenshotIntegration } from '../../src/constructs/github-screenshot-integration';
 
@@ -70,7 +71,12 @@ describe('GitHubScreenshotIntegration construct', () => {
     // crashes reach the queue — each one means the screenshot pipeline is
     // silently down. Without the alarm the queue is "for operator
     // inspection" that no operator is ever told to make.
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 1);
+    //
+    // Two alarms total: this DLQ-depth alarm (a record LANDED) and the
+    // Lambda-Errors alarm below (invocations are FAILING, before Lambda's
+    // async retries have exhausted onto the DLQ). They are complementary,
+    // not redundant — see the next test.
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 2);
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       MetricName: 'ApproximateNumberOfMessagesVisible',
       Namespace: 'AWS/SQS',
@@ -84,6 +90,44 @@ describe('GitHubScreenshotIntegration construct', () => {
           Name: 'QueueName',
           Value: Match.objectLike({
             'Fn::GetAtt': Match.arrayWith([Match.stringLikeRegexp('WebhookProcessorDlq')]),
+          }),
+        }),
+      ]),
+    });
+  });
+
+  test('alarms on the processor Lambda Errors metric (>=1 in 5min, 2 eval periods)', () => {
+    // #284 AC: an alarm on the processor's Errors metric. This is DISTINCT
+    // from the DLQ-depth alarm above — the DLQ-depth alarm only fires once
+    // a failure has survived Lambda's async retry ladder and LANDED on the
+    // queue, whereas an Errors alarm fires as soon as invocations start
+    // failing, catching a systemic break (IAM regression, AgentCore quota
+    // exhaustion, dependency outage) at the first faulting invocation.
+    // Mirrors `task-orchestrator.ts` OrchestratorErrorAlarm's idiom.
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      MetricName: 'Errors',
+      Namespace: 'AWS/Lambda',
+      // metricErrors() defaults to Sum — the correct statistic for an
+      // error COUNT (vs Average/Maximum). Pin it so a future edit that
+      // swaps the statistic can't silently change the alarm's semantics.
+      Statistic: 'Sum',
+      Period: 300,
+      Threshold: 1,
+      // >= 1, not > 1. Relies on a CDK default otherwise, and
+      // GreaterThanThreshold would silently require TWO errors to fire.
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      EvaluationPeriods: 2,
+      // 1-of-2, not 2-of-2. Unset, DatapointsToAlarm defaults to
+      // EvaluationPeriods, and a single-event crash would never alarm
+      // (its Errors datapoints land in one period; NOT_BREACHING fills
+      // the neighbour). Pinned so that regression is caught here.
+      DatapointsToAlarm: 1,
+      TreatMissingData: 'notBreaching',
+      Dimensions: Match.arrayWith([
+        Match.objectLike({
+          Name: 'FunctionName',
+          Value: Match.objectLike({
+            Ref: Match.stringLikeRegexp('WebhookProcessorFn'),
           }),
         }),
       ]),
@@ -126,5 +170,118 @@ describe('GitHubScreenshotIntegration construct', () => {
       TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
       PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
     });
+  });
+});
+
+describe('GitHubScreenshotIntegration — task-table grants (iteration-UX)', () => {
+  let template: Template;
+
+  beforeAll(() => {
+    const app = new App();
+    const stack = new Stack(app, 'TaskTableStack');
+    const api = new apigw.RestApi(stack, 'TestApi');
+    const githubTokenSecret = new secretsmanager.Secret(stack, 'GitHubToken');
+    // A table carrying the LinearIssueIndex GSI the processor must Query to
+    // find the iteration's maturing reply (to append the `· [preview]` link).
+    const taskTable = new dynamodb.Table(stack, 'TaskTable', {
+      partitionKey: { name: 'task_id', type: dynamodb.AttributeType.STRING },
+    });
+    taskTable.addGlobalSecondaryIndex({
+      indexName: 'LinearIssueIndex',
+      partitionKey: { name: 'linear_issue_id', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'created_at', type: dynamodb.AttributeType.STRING },
+    });
+
+    // The Linear index Query is part of Linear wiring (ADR-024), so the
+    // processor needs a Linear registry for the grant to exist.
+    const linearWorkspaceRegistryTable = dynamodb.Table.fromTableName(stack, 'LinearRegistry', 'LinearRegistry');
+    new GitHubScreenshotIntegration(stack, 'Screenshot', { api, githubTokenSecret, taskTable, linearWorkspaceRegistryTable });
+    template = Template.fromStack(stack);
+  });
+
+  test('grants dynamodb:Query scoped to the LinearIssueIndex GSI (not a blanket read)', () => {
+    // REGRESSION: the preview-link append (findIterationReplyId) Queries
+    // LinearIssueIndex, but grantWriteData covers only UpdateItem — without an
+    // explicit Query grant the processor hit AccessDenied at runtime and
+    // silently logged "no reply id found" (unit-mocked ddb never caught it).
+    // Pin a Query statement whose resource ARN names the index.
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: 'Allow',
+            Action: 'dynamodb:Query',
+            Resource: Match.objectLike({
+              'Fn::Join': Match.arrayWith([
+                Match.arrayWith([Match.stringLikeRegexp('index/LinearIssueIndex')]),
+              ]),
+            }),
+          }),
+        ]),
+      },
+    });
+  });
+
+  test('grants dynamodb:GetItem on the TaskTable base ARN (head_sha attribution read)', () => {
+    // REGRESSION: findIterationReplyId Queries the GSI (granted above) then
+    // GetItems each candidate's head_sha on the BASE table to attribute a
+    // deploy to the right iteration when several iterations overlap. The
+    // Query GSI grant does NOT cover GetItem on the base table, so the read
+    // threw AccessDenied, was swallowed non-fatally, and the preview was posted
+    // to the PR but never appended to the Linear iteration reply. Pin a GetItem
+    // statement whose resource ARN is the base table (no index/ suffix).
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: 'Allow',
+            Action: 'dynamodb:GetItem',
+            Resource: Match.objectLike({
+              'Fn::Join': Match.arrayWith([
+                Match.arrayWith([Match.stringLikeRegexp('table/')]),
+              ]),
+            }),
+          }),
+        ]),
+      },
+    });
+  });
+});
+
+describe('GitHubScreenshotIntegration without a tracker', () => {
+  test('grants no issue-index Query, but keeps the base-table GetItem', () => {
+    const stack = new Stack(new App(), 'ScreenshotsOnly');
+    new GitHubScreenshotIntegration(stack, 'Screenshots', {
+      api: new apigw.RestApi(stack, 'Api'),
+      githubTokenSecret: new secretsmanager.Secret(stack, 'Token'),
+      taskTable: dynamodb.Table.fromTableName(stack, 'Tasks', 'Tasks'),
+    });
+    const text = JSON.stringify(Template.fromStack(stack).toJSON());
+    expect(text).not.toContain('/index/LinearIssueIndex');
+    expect(text).not.toContain('/index/JiraIssueIndex');
+    expect(text).toContain('dynamodb:GetItem');
+  });
+});
+
+describe('Jira screenshot delivery wiring', () => {
+  let template: Template;
+  beforeAll(() => {
+    const stack = new Stack(new App(), 'JiraScreenshots');
+    new GitHubScreenshotIntegration(stack, 'Screenshots', {
+      api: new apigw.RestApi(stack, 'Api'),
+      githubTokenSecret: new secretsmanager.Secret(stack, 'Token'),
+      taskTable: dynamodb.Table.fromTableName(stack, 'Tasks', 'Tasks'),
+      jiraWorkspaceRegistryTable: dynamodb.Table.fromTableName(stack, 'Jira', 'JiraRegistry'),
+    });
+    template = Template.fromStack(stack);
+  });
+  test('configures the registry and scoped Jira index/OAuth grants', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: { Variables: Match.objectLike({ JIRA_WORKSPACE_REGISTRY_TABLE_NAME: 'JiraRegistry' }) },
+    });
+    const policies = JSON.stringify(template.findResources('AWS::IAM::Policy'));
+    expect(policies).toContain('Tasks/index/JiraIssueIndex');
+    expect(policies).toContain('bgagent-jira-oauth-*');
+    expect(policies).toContain('secretsmanager:PutSecretValue');
   });
 });

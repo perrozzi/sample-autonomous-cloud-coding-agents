@@ -17,7 +17,28 @@
  *  SOFTWARE.
  */
 
-import { buildScreenshotKey, encodeMarkdownUrl, isAllowedScreenshotUrl } from '../../../src/handlers/shared/screenshot-url';
+import { buildScreenshotKey, encodeMarkdownUrl, extractTaskIdFromBranch, isAllowedScreenshotUrl } from '../../../src/handlers/shared/screenshot-url';
+
+describe('extractTaskIdFromBranch (#247 — screenshot → parent panel)', () => {
+  test('pulls the taskId from a standard ABCA branch (2nd segment)', () => {
+    expect(extractTaskIdFromBranch('bgagent/01TASKID123/abca-300-book-with-points'))
+      .toBe('01TASKID123');
+  });
+  test('tolerates extra trailing segments (taskId is always 2nd)', () => {
+    expect(extractTaskIdFromBranch('bgagent/01TASKID123/abca-300/extra')).toBe('01TASKID123');
+  });
+  test('null for a non-ABCA branch (human / fork default / too few segments)', () => {
+    expect(extractTaskIdFromBranch('main')).toBeNull();
+    expect(extractTaskIdFromBranch('feature/foo')).toBeNull();
+    expect(extractTaskIdFromBranch('bgagent')).toBeNull();
+    expect(extractTaskIdFromBranch('bgagent//slug')).toBeNull(); // empty taskId
+  });
+  test('null for empty / nullish', () => {
+    expect(extractTaskIdFromBranch('')).toBeNull();
+    expect(extractTaskIdFromBranch(undefined)).toBeNull();
+    expect(extractTaskIdFromBranch(null)).toBeNull();
+  });
+});
 
 describe('buildScreenshotKey', () => {
   test('produces a screenshots/<owner>_<repo>/<sha>-<id>-<suffix>.png shape', () => {
@@ -35,14 +56,14 @@ describe('buildScreenshotKey', () => {
   test('replaces ALL slashes in the repo slug, not just the first', () => {
     // Defensive: GitHub repo names are owner/name (one slash), but
     // `replace('/', '_')` would silently leave a second slash through.
-    // (theagenticguy PR-241 review nit.)
+    // Reject keys without a random suffix.
     const key = buildScreenshotKey('owner/sub/repo', 'abc1234');
     expect(key.split('/')[0]).toBe('screenshots');
     expect(key.split('/')[1]).toBe('owner_sub_repo');
   });
 
   test('high-entropy suffix differs across calls (URL is not enumerable)', () => {
-    // theagenticguy PR-241 review: keys without a random suffix are
+    // Keys without a random suffix are rejected.
     // guessable from the public PR (org+repo+sha all visible).
     const seen = new Set<string>();
     for (let i = 0; i < 100; i++) {
@@ -112,7 +133,7 @@ describe('isAllowedScreenshotUrl', () => {
     ['https://[::ffff:10.0.0.1]/', 'IPv4-mapped IPv6'],
     ['https://[2001:db8::1]:8443/path', 'global IPv6 with port + path'],
   ])('rejects every IPv6 literal %s (%s)', (url) => {
-    // krokoko PR-241 round-3 finding 2: enumerating ranges missed
+    // Enumerating ranges missed by naive host checks.
     // fc00::/7 and NAT64. Preview URLs are always DNS names, so any
     // IPv6 literal is rejected wholesale.
     expect(isAllowedScreenshotUrl(url)).toBe(false);
@@ -128,7 +149,7 @@ describe('isAllowedScreenshotUrl', () => {
 
 describe('encodeMarkdownUrl', () => {
   test('percent-encodes parens so a crafted path cannot break out of a markdown link', () => {
-    // krokoko PR-241 round-3 finding 1: the WHATWG URL parser keeps `)`
+    // WHATWG URL parser keeps `)` in the host component.
     // in the path, so a clean-hostname URL can still close the `](…)`
     // early and inject content into a comment posted under ABCA's token.
     const attack = 'https://preview.vercel.app/x)](https://evil/a.png)';

@@ -19,12 +19,13 @@
 
 import * as crypto from 'crypto';
 import { CliError } from './errors';
+import { describeTokenShape } from './linear-oauth';
 
 /**
  * Atlassian OAuth (3LO) endpoint URLs. Fixed across all tenants.
  */
-export const JIRA_AUTHORIZE_ENDPOINT = 'https://auth.atlassian.com/authorize';
-export const JIRA_TOKEN_ENDPOINT = 'https://auth.atlassian.com/oauth/token';
+const JIRA_AUTHORIZE_ENDPOINT = 'https://auth.atlassian.com/authorize';
+const JIRA_TOKEN_ENDPOINT = 'https://auth.atlassian.com/oauth/token';
 
 /**
  * Scopes for the agent install. The classic-scope set required for ABCA's
@@ -36,7 +37,7 @@ export const JIRA_TOKEN_ENDPOINT = 'https://auth.atlassian.com/oauth/token';
  *   the access token expires after 1h and the integration cannot
  *   self-renew.
  */
-export const JIRA_OAUTH_SCOPES = [
+const JIRA_OAUTH_SCOPES = [
   'read:jira-work',
   'write:jira-work',
   'read:jira-user',
@@ -100,17 +101,28 @@ export interface StoredJiraOauthToken {
   readonly updated_at: string;
   /** Cognito sub of the admin who ran `bgagent jira setup`. Audit only. */
   readonly installed_by_platform_user_id: string;
+  /** Forge v2 web-trigger URL used for outbound app-auth writes. */
+  readonly app_actor_proxy_url?: string;
+  /** HMAC secret shared with the Forge app's web-trigger handler. */
+  readonly app_actor_shared_secret?: string;
+  /** Jira app account id verified during `bgagent jira app-setup`. */
+  readonly app_actor_account_id?: string;
+  /** Jira app display name verified during `bgagent jira app-setup`. */
+  readonly app_actor_display_name?: string;
+  /** ISO-8601 timestamp of the latest successful app-actor setup. */
+  readonly app_actor_configured_at?: string;
   /**
    * Per-tenant Jira webhook signing secret.
    *
-   * Atlassian's "Generic webhooks" support a per-webhook secret that
-   * signs events with `X-Hub-Signature: sha256=<hex>`. Webhook
-   * subscriptions are tenant-scoped, so a single stack-wide signing
-   * secret cannot verify events from multiple tenants.
+   * Atlassian's "Generic webhooks" support a per-webhook secret that signs
+   * events with `X-Hub-Signature: sha256=<hex>`. The receiver uses this copy
+   * when the payload carries cloudId. Jira admin-console payloads omit
+   * cloudId, so the sole active tenant also synchronizes its value to the
+   * stack-wide verifier.
    *
    * Optional for back-compat: tokens written before per-tenant signing
-   * was wired up won't have it, and the receiver falls back to the
-   * stack-wide `JIRA_WEBHOOK_SECRET_ARN` for those installs.
+   * was wired up won't have it, so the receiver uses the stack-wide
+   * `JIRA_WEBHOOK_SECRET_ARN` verifier for those installs.
    */
   readonly webhook_signing_secret?: string;
 }
@@ -120,7 +132,7 @@ export interface StoredJiraOauthToken {
  * name is `${JIRA_OAUTH_SECRET_PREFIX}<cloudId>`. Use this when scanning
  * Secrets Manager for every tenant install.
  */
-export const JIRA_OAUTH_SECRET_PREFIX = 'bgagent-jira-oauth-';
+const JIRA_OAUTH_SECRET_PREFIX = 'bgagent-jira-oauth-';
 
 /**
  * Build the secret name for a given Jira cloudId. Matches the naming
@@ -129,6 +141,49 @@ export const JIRA_OAUTH_SECRET_PREFIX = 'bgagent-jira-oauth-';
  */
 export function jiraOauthSecretName(cloudId: string): string {
   return `${JIRA_OAUTH_SECRET_PREFIX}${cloudId}`;
+}
+
+/**
+ * Deserialize and validate a stored Jira OAuth bundle read from Secrets
+ * Manager. Enforces the required-field contract so a truncated or
+ * malformed secret surfaces an actionable "re-run setup" error instead
+ * of a downstream `undefined` deref. `secretId` is echoed into the error
+ * so operators know which secret to fix.
+ */
+export function parseStoredJiraOauthToken(
+  secretString: string | undefined,
+  secretId: string,
+): StoredJiraOauthToken {
+  if (!secretString) {
+    throw new CliError(`OAuth secret '${secretId}' has no SecretString. Re-run \`bgagent jira setup\`.`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(secretString);
+  } catch {
+    throw new CliError(`OAuth secret '${secretId}' is not valid JSON. Re-run \`bgagent jira setup\`.`);
+  }
+  if (typeof parsed !== 'object' || parsed === null) {
+    throw new CliError(`OAuth secret '${secretId}' has an unexpected shape. Re-run \`bgagent jira setup\`.`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  const required = [
+    'access_token',
+    'refresh_token',
+    'expires_at',
+    'client_id',
+    'client_secret',
+    'cloud_id',
+    'site_url',
+  ];
+  const missing = required.filter((key) => typeof obj[key] !== 'string' || (obj[key] as string).length === 0);
+  if (missing.length > 0) {
+    throw new CliError(
+      `OAuth secret '${secretId}' is missing required field${missing.length === 1 ? '' : 's'} ${missing.join(', ')}. `
+      + `Re-run \`bgagent jira setup\` for tenant '${String(obj.cloud_id ?? 'unknown')}'.`,
+    );
+  }
+  return parsed as StoredJiraOauthToken;
 }
 
 /**
@@ -270,7 +325,7 @@ async function parseTokenResponse(
   if (!isJiraTokenResponse(body)) {
     throw new CliError(
       `Atlassian /oauth/token returned an unexpected shape for ${contextLabel}: `
-      + `${JSON.stringify(body).slice(0, 200)}`,
+      + describeTokenShape(body),
     );
   }
   return body;

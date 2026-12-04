@@ -17,8 +17,9 @@
  *  SOFTWARE.
  */
 
-import { App, Stack } from 'aws-cdk-lib';
-import { Match, Template } from 'aws-cdk-lib/assertions';
+import { App, Aspects, Stack } from 'aws-cdk-lib';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
+import { AwsSolutionsChecks } from 'cdk-nag';
 import { AgentVpc } from '../../src/constructs/agent-vpc';
 
 describe('AgentVpc', () => {
@@ -148,5 +149,114 @@ describe('AgentVpc with custom props', () => {
     const template = Template.fromStack(stack);
 
     template.resourceCountIs('AWS::EC2::NatGateway', 2);
+  });
+
+  test('accepts explicit availabilityZones', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack', {
+      env: { account: '123456789012', region: 'us-east-1' },
+    });
+    new AgentVpc(stack, 'AgentVpc', {
+      availabilityZones: ['us-east-1b', 'us-east-1c'],
+    });
+    const template = Template.fromStack(stack);
+
+    // 2 explicit AZs × 2 subnet types = 4 subnets
+    template.resourceCountIs('AWS::EC2::Subnet', 4);
+
+    // Subnets are pinned to the requested AZ *names* — the whole point of the
+    // fix (a wrong-count assertion would pass even if AZs were unpinned).
+    template.hasResourceProperties('AWS::EC2::Subnet', { AvailabilityZone: 'us-east-1b' });
+    template.hasResourceProperties('AWS::EC2::Subnet', { AvailabilityZone: 'us-east-1c' });
+  });
+
+  test('throws when both availabilityZones and maxAzs are supplied', () => {
+    // ec2.Vpc rejects the combination; surface it rather than silently dropping
+    // maxAzs, which hid a wrong mental model at the call site.
+    const stack = new Stack(new App(), 'TestStack', {
+      env: { account: '123456789012', region: 'us-east-1' },
+    });
+    expect(() => new AgentVpc(stack, 'AgentVpc', {
+      availabilityZones: ['us-east-1b', 'us-east-1c'],
+      maxAzs: 3,
+    })).toThrow(/availabilityZones or maxAzs, but not both/);
+  });
+
+  test('throws when fewer than two availabilityZones are supplied', () => {
+    const stack = new Stack(new App(), 'TestStack', {
+      env: { account: '123456789012', region: 'us-east-1' },
+    });
+    expect(() => new AgentVpc(stack, 'AgentVpc', { availabilityZones: ['us-east-1b'] }))
+      .toThrow(/at least 2 availability zones/);
+  });
+
+  test('env-agnostic synth falls back to Fn::GetAZs (no pinning, no crash)', () => {
+    const app = new App();
+    // No env → account/region are tokens. The production AgentStack synthesizes
+    // this way, so auto-pin is skipped and CDK selects AZs at deploy time.
+    const stack = new Stack(app, 'TestStack');
+    new AgentVpc(stack, 'AgentVpc');
+    const template = Template.fromStack(stack);
+
+    // Default maxAzs (2) → 4 subnets; AZ resolved at deploy via Fn::GetAZs.
+    template.resourceCountIs('AWS::EC2::Subnet', 4);
+    template.hasResourceProperties('AWS::EC2::Subnet', {
+      AvailabilityZone: {
+        'Fn::Select': Match.arrayWith([{ 'Fn::GetAZs': '' }]),
+      },
+    });
+  });
+
+  test('availabilityZones with 3 zones creates 6 subnets', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack', {
+      env: { account: '123456789012', region: 'us-east-1' },
+    });
+    new AgentVpc(stack, 'AgentVpc', {
+      availabilityZones: ['us-east-1b', 'us-east-1c', 'us-east-1d'],
+    });
+    const template = Template.fromStack(stack);
+
+    // 3 AZs × 2 subnet types = 6 subnets
+    template.resourceCountIs('AWS::EC2::Subnet', 6);
+  });
+});
+
+describe('AgentVpc under cdk-nag', () => {
+  let stack: Stack;
+  let template: Template;
+
+  beforeAll(() => {
+    stack = new Stack(new App(), 'TestStack', {
+      env: { account: '123456789012', region: 'us-east-1' },
+    });
+    new AgentVpc(stack, 'AgentVpc');
+    Aspects.of(stack).add(new AwsSolutionsChecks());
+    template = Template.fromStack(stack);
+  });
+
+  test('emits no warning for a rule that cdk-nag could not evaluate', () => {
+    Annotations.fromStack(stack).hasNoWarning('*', Match.stringLikeRegexp('CdkNagValidationFailure'));
+  });
+
+  test('exempts only the EC23 validation failure, on groups that admit nothing but the VPC range on 443', () => {
+    const [vpcId] = Object.keys(template.findResources('AWS::EC2::VPC'));
+    const groups = Object.values(template.findResources('AWS::EC2::SecurityGroup', {
+      Properties: { GroupDescription: Match.stringLikeRegexp('Endpoint/SecurityGroup$') },
+    }));
+    expect(groups).toHaveLength(7);
+    for (const group of groups) {
+      // The broad id (AwsSolutions-EC23) would also hide a real finding.
+      expect(group.Metadata?.cdk_nag?.rules_to_suppress).toEqual([
+        { id: 'CdkNagValidationFailure', applies_to: ['AwsSolutions-EC23'], reason: expect.any(String) },
+      ]);
+      expect(group.Properties.SecurityGroupIngress).toEqual([{
+        CidrIp: { 'Fn::GetAtt': [vpcId, 'CidrBlock'] },
+        Description: expect.anything(),
+        FromPort: 443,
+        IpProtocol: 'tcp',
+        ToPort: 443,
+      }]);
+    }
   });
 });

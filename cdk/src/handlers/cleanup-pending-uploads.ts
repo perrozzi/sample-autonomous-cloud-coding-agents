@@ -42,11 +42,12 @@ import {
 } from '@aws-sdk/client-dynamodb';
 import { DeleteObjectsCommand, ListObjectVersionsCommand, S3Client } from '@aws-sdk/client-s3';
 import { ulid } from 'ulid';
-import { ATTACHMENT_OBJECT_KEY_PREFIX } from '../constructs/attachments-bucket';
 import { logger } from './shared/logger';
+import { ATTACHMENT_OBJECT_KEY_PREFIX } from './shared/storage-names';
+import { makeClient } from './shared/ua';
 
-const ddb = new DynamoDBClient({});
-const s3 = new S3Client({});
+const ddb = makeClient(DynamoDBClient);
+const s3 = makeClient(S3Client);
 
 const TASK_TABLE = process.env.TASK_TABLE_NAME!;
 const EVENTS_TABLE = process.env.TASK_EVENTS_TABLE_NAME!;

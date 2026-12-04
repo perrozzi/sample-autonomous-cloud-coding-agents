@@ -65,6 +65,112 @@ describe('repo onboard/offboard', () => {
     expect(put.input.Item?.compute_type).toBe('agentcore');
   });
 
+  test('onboardRepo probes when an existing repo is switched to lambda-microvm', async () => {
+    const { loadRepoConfig } = jest.requireMock('../../src/repo-lookup') as {
+      loadRepoConfig: jest.Mock;
+    };
+    loadRepoConfig.mockResolvedValueOnce({
+      repo: 'acme/a',
+      status: 'active',
+      compute_type: 'agentcore',
+    });
+    const microvmSend = jest.fn().mockResolvedValue({ images: [] });
+
+    await onboardRepo(
+      'us-east-1',
+      'RepoTable',
+      'acme/a',
+      { computeType: 'lambda-microvm' },
+      { lambdaMicrovmClientFactory: () => ({ send: microvmSend }) },
+    );
+
+    expect(microvmSend).toHaveBeenCalledTimes(1);
+    const put = ddbSend.mock.calls[0][0] as PutCommand;
+    expect(put.input.Item?.compute_type).toBe('lambda-microvm');
+  });
+
+  test('onboardRepo probes when reactivating an existing lambda-microvm repo without a flag', async () => {
+    const { loadRepoConfig } = jest.requireMock('../../src/repo-lookup') as {
+      loadRepoConfig: jest.Mock;
+    };
+    loadRepoConfig.mockResolvedValueOnce({
+      repo: 'acme/a',
+      status: 'removed',
+      compute_type: 'lambda-microvm',
+    });
+    const microvmSend = jest.fn().mockResolvedValue({ images: [] });
+
+    await onboardRepo(
+      'us-east-1',
+      'RepoTable',
+      'acme/a',
+      {},
+      { lambdaMicrovmClientFactory: () => ({ send: microvmSend }) },
+    );
+
+    expect(microvmSend).toHaveBeenCalledTimes(1);
+    const put = ddbSend.mock.calls[0][0] as PutCommand;
+    expect(put.input.Item?.compute_type).toBe('lambda-microvm');
+  });
+
+  test('onboardRepo rejects lambda-microvm when its availability probe fails', async () => {
+    const microvmSend = jest.fn().mockRejectedValue(
+      Object.assign(new Error('unknown service'), { name: 'UnrecognizedClientException' }),
+    );
+
+    await expect(onboardRepo(
+      'eu-central-1',
+      'RepoTable',
+      'acme/a',
+      { computeType: 'lambda-microvm' },
+      { lambdaMicrovmClientFactory: () => ({ send: microvmSend }) },
+    )).rejects.toThrow(
+      'Launch regions: us-east-1, us-east-2, us-west-2, eu-west-1, ap-northeast-1. '
+      + 'Use --compute-type agentcore or --compute-type ecs',
+    );
+
+    expect(ddbSend).not.toHaveBeenCalled();
+  });
+
+  test.each(['lambda-microvm', 'lambda-microvm,ecs'])('inherits %s and probes availability without persisting a default pin', async computeTypes => {
+    const send = jest.fn().mockResolvedValue({ images: [] });
+    const config = await onboardRepo('us-east-1', 'RepoTable', 'acme/a', {
+      deployment: {
+        stackName: 'test',
+        computeTypes,
+        computeSubstrate: computeTypes,
+        computeDeploymentMode: computeTypes.includes(',') ? 'additive' : 'exclusive',
+      },
+    }, { lambdaMicrovmClientFactory: () => ({ send }) });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(config.compute_type).toBeUndefined();
+  });
+
+  test('rejects an AgentCore pin when the additive deployment omits AgentCore', async () => {
+    const { loadRepoConfig } = jest.requireMock('../../src/repo-lookup') as { loadRepoConfig: jest.Mock };
+    loadRepoConfig.mockResolvedValueOnce({ repo: 'acme/a', status: 'active', compute_type: 'agentcore' });
+    await expect(onboardRepo('us-east-1', 'RepoTable', 'acme/a', {
+      deployment: {
+        stackName: 'test',
+        computeTypes: 'ecs,lambda-microvm',
+        computeSubstrate: 'ecs,lambda-microvm',
+        computeDeploymentMode: 'additive',
+      },
+    })).rejects.toThrow(/deploys only 'ecs, lambda-microvm'/);
+    expect(ddbSend).not.toHaveBeenCalled();
+  });
+
+  test('rejects stale stored overrides before a probe or write', async () => {
+    const { loadRepoConfig } = jest.requireMock('../../src/repo-lookup') as { loadRepoConfig: jest.Mock };
+    loadRepoConfig.mockResolvedValueOnce({ repo: 'acme/a', status: 'active', compute_type: 'lambda-microvm' });
+    const send = jest.fn();
+    await expect(onboardRepo('us-east-1', 'RepoTable', 'acme/a', {
+      deployment: { stackName: 'test', computeSubstrate: 'ecs', computeDeploymentMode: 'exclusive' },
+    }, { lambdaMicrovmClientFactory: () => ({ send }) })).rejects.toThrow(/deploys only 'ecs'/);
+    expect(send).not.toHaveBeenCalled();
+    expect(ddbSend).not.toHaveBeenCalled();
+  });
+
   test('offboardRepo sets removed status and TTL', async () => {
     await offboardRepo('us-east-1', 'RepoTable', 'acme/a');
 
@@ -95,6 +201,7 @@ describe('repo onboard/offboard', () => {
       cedar_policies: ['policy'],
       approval_gate_cap: 10,
       max_budget_usd: 5,
+      memory_token_budget: 4000,
     });
 
     await onboardRepo('us-east-1', 'RepoTable', 'acme/a');
@@ -102,6 +209,17 @@ describe('repo onboard/offboard', () => {
     const put = ddbSend.mock.calls[0][0] as PutCommand;
     expect(put.input.Item?.onboarded_at).toBe('2025-01-01T00:00:00Z');
     expect(put.input.Item?.cedar_policies).toEqual(['policy']);
+    // Blueprint-only settings have no flag here: a re-onboard must not drop them.
+    expect(put.input.Item).toMatchObject({ approval_gate_cap: 10, max_budget_usd: 5, memory_token_budget: 4000 });
+  });
+
+  test('onboardRepo writes no Blueprint-only setting the existing row does not have', async () => {
+    await onboardRepo('us-east-1', 'RepoTable', 'acme/a');
+
+    const put = ddbSend.mock.calls[0][0] as PutCommand;
+    for (const key of ['approval_gate_cap', 'max_budget_usd', 'memory_token_budget']) {
+      expect(put.input.Item).not.toHaveProperty(key);
+    }
   });
 
   test('onboardRepo persists --poll-interval override', async () => {

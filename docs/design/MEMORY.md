@@ -49,7 +49,7 @@ flowchart LR
 
 ### Phase 1: Load (context hydration)
 
-Before the agent touches code, the orchestrator loads external memory via two parallel `RetrieveMemoryRecordsCommand` calls (semantic + episodic, 5-second timeout). Results are trimmed to a 2,000-token budget and injected into the agent's system prompt.
+Before the agent touches code, the orchestrator loads external memory via two parallel `RetrieveMemoryRecordsCommand` calls (semantic + episodic, 5-second timeout). Results are trimmed to a token budget and injected into the agent's system prompt. The budget is 2,000 tokens unless the repository's `RepoConfig` record holds a `memory_token_budget`, which a Blueprint sets with `agent.memoryTokenBudget` (see [Repository onboarding](./REPO_ONBOARDING.md#platform-defaults)).
 
 | Retrieval | Strategy | Namespace | What it returns |
 |---|---|---|---|
@@ -81,6 +81,8 @@ Triggered by GitHub webhooks, not by agent execution:
 - **PR review events** - Extract actionable rules via LLM, write to review feedback memory
 - **PR close/merge events** - Record outcome signal (positive/negative) on the task episode
 
+For the new pull requests that the hourly read of GitHub follows, the merge or close itself is already on the task record, and in the task's events as `pr_outcome_recorded` (see [Pull-request outcomes](./OBSERVABILITY.md#pull-request-outcomes) in OBSERVABILITY.md).
+
 ## Memory components
 
 ### Short-term memory
@@ -93,7 +95,7 @@ Cross-session, durable memory with semantic search. The agent writes after each 
 
 ### Code attribution
 
-Every agent commit carries `Task-Id:` and `Prompt-Version:` trailers (via a git hook installed during `setup_repo()`). The prompt version is a SHA-256 hash of deterministic prompt parts only (memory context is excluded because it varies per run). This enables queries like "what prompt led to this code change?" and supports the evaluation pipeline.
+Every agent commit carries `Task-Id:` and `Prompt-Version:` trailers (via a git hook installed during `setup_repo()`; it also names the workflow and its step, see [OBSERVABILITY.md](./OBSERVABILITY.md#code-attribution)). The prompt version is a SHA-256 hash of deterministic prompt parts only (memory context is excluded because it varies per run). This enables queries like "what prompt led to this code change?" and supports the evaluation pipeline.
 
 ### Review feedback memory
 
@@ -206,4 +208,4 @@ flowchart TB
 | 5. Write-ahead validation | Open | Planned: separate model evaluates proposed memory updates before commit |
 | 6. Anomaly detection | Open | Planned: write pattern monitoring, behavioral drift detection, automatic halt |
 
-See [ROADMAP.md](../guides/ROADMAP.md) for the phased implementation plan and [SECURITY.md](./SECURITY.md) for the broader security context.
+See [GitHub issues](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues) for the phased implementation plan and [SECURITY.md](./SECURITY.md) for the broader security context.

@@ -17,13 +17,17 @@
  *  SOFTWARE.
  */
 
-import { App, Stack } from 'aws-cdk-lib';
+import { App, Lazy, Stack } from 'aws-cdk-lib';
 import { Annotations, Template, Match } from 'aws-cdk-lib/assertions';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import { Blueprint, type BlueprintProps } from '../../src/constructs/blueprint';
+import { MAX_BUDGET_USD_MAX, MAX_BUDGET_USD_MIN } from '../../src/handlers/shared/types';
 
-function createStack(props?: Partial<BlueprintProps>): { stack: Stack; template: Template } {
-  const app = new App();
+function createStack(
+  props?: Partial<BlueprintProps>,
+  context?: Record<string, unknown>,
+): { stack: Stack; template: Template } {
+  const app = new App({ context });
   const stack = new Stack(app, 'TestStack');
 
   const repoTable = new dynamodb.Table(stack, 'RepoTable', {
@@ -126,11 +130,11 @@ describe('Blueprint construct', () => {
 
   test('maps agent model ID prop', () => {
     const { template } = createStack({
-      agent: { modelId: 'anthropic.claude-sonnet-4-6' },
+      agent: { modelId: 'us.anthropic.claude-sonnet-4-6' },
     });
     const parts = getCreateJoinParts(template);
     const serialized = parts.join('');
-    expect(serialized).toContain('"model_id":{"S":"anthropic.claude-sonnet-4-6"}');
+    expect(serialized).toContain('"model_id":{"S":"us.anthropic.claude-sonnet-4-6"}');
   });
 
   test('maps agent max turns prop', () => {
@@ -140,6 +144,136 @@ describe('Blueprint construct', () => {
     const parts = getCreateJoinParts(template);
     const serialized = parts.join('');
     expect(serialized).toContain('"max_turns":{"N":"50"}');
+  });
+
+  // --- #748: agent.maxBudgetUsd (mirrors agent.maxTurns) ------------------
+
+  test('maps agent max budget prop', () => {
+    const { template } = createStack({
+      agent: { maxBudgetUsd: 25 },
+    });
+    const parts = getCreateJoinParts(template);
+    const serialized = parts.join('');
+    expect(serialized).toContain('"max_budget_usd":{"N":"25"}');
+  });
+
+  test('maps a fractional agent max budget prop without rounding', () => {
+    const { template } = createStack({
+      agent: { maxBudgetUsd: 2.5 },
+    });
+    const parts = getCreateJoinParts(template);
+    const serialized = parts.join('');
+    expect(serialized).toContain('"max_budget_usd":{"N":"2.5"}');
+  });
+
+  test('omits max_budget_usd when agent is absent', () => {
+    const { template } = createStack();
+    const parts = getCreateJoinParts(template);
+    const serialized = parts.join('');
+    expect(serialized).not.toContain('max_budget_usd');
+  });
+
+  test('omits max_budget_usd when maxBudgetUsd is undefined', () => {
+    const { template } = createStack({
+      agent: { maxTurns: 50 },
+    });
+    const parts = getCreateJoinParts(template);
+    const serialized = parts.join('');
+    expect(serialized).not.toContain('max_budget_usd');
+  });
+
+  test('exposes maxBudgetUsd as a public property when configured', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    const blueprint = new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      agent: { maxBudgetUsd: 12.5 },
+    });
+
+    expect(blueprint.maxBudgetUsd).toBe(12.5);
+  });
+
+  test('maxBudgetUsd public property is undefined when absent', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    const blueprint = new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+    });
+
+    expect(blueprint.maxBudgetUsd).toBeUndefined();
+  });
+
+  test('onUpdate includes max_budget_usd in UpdateExpression', () => {
+    const { template } = createStack({
+      agent: { maxBudgetUsd: 7.25 },
+    });
+    const parts = getUpdateJoinParts(template);
+    const serialized = parts.join('');
+    expect(serialized).toContain('#max_budget_usd');
+    expect(serialized).toContain('"N":"7.25"');
+  });
+
+  test('onUpdate omits max_budget_usd when not configured', () => {
+    const { template } = createStack({
+      agent: { maxTurns: 50 },
+    });
+    const parts = getUpdateJoinParts(template);
+    const serialized = parts.join('');
+    expect(serialized).not.toContain('max_budget_usd');
+  });
+
+  test('maps agent memory token budget prop', () => {
+    const { template } = createStack({
+      agent: { memoryTokenBudget: 4000 },
+    });
+    const serialized = getCreateJoinParts(template).join('');
+    expect(serialized).toContain('"memory_token_budget":{"N":"4000"}');
+  });
+
+  test('onUpdate sets memory_token_budget', () => {
+    const { template } = createStack({
+      agent: { memoryTokenBudget: 4000 },
+    });
+    const serialized = getUpdateJoinParts(template).join('');
+    expect(serialized).toContain('#memory_token_budget = :memory_token_budget');
+    expect(serialized).toContain('"#memory_token_budget":"memory_token_budget"');
+    expect(serialized).toContain('":memory_token_budget":{"N":"4000"}');
+  });
+
+  test('omits memory_token_budget on create and update when memoryTokenBudget is undefined', () => {
+    const { template } = createStack({
+      agent: { maxBudgetUsd: 5 },
+    });
+    expect(getCreateJoinParts(template).join('')).not.toContain('memory_token_budget');
+    expect(getUpdateJoinParts(template).join('')).not.toContain('memory_token_budget');
+  });
+
+  test('exposes memoryTokenBudget as a public property, undefined when absent', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    const configured = new Blueprint(stack, 'Configured', {
+      repo: 'org/configured',
+      repoTable,
+      agent: { memoryTokenBudget: 4000 },
+    });
+    const absent = new Blueprint(stack, 'Absent', { repo: 'org/absent', repoTable });
+
+    expect(configured.memoryTokenBudget).toBe(4000);
+    expect(absent.memoryTokenBudget).toBeUndefined();
   });
 
   test('maps system prompt overrides prop', () => {
@@ -300,6 +434,135 @@ describe('Blueprint construct', () => {
     expect(serialized).toContain('#cedar_policies');
   });
 
+  // --- Registry asset refs (#246) ---
+
+  test('maps registry asset refs to DynamoDB lists', () => {
+    const { template } = createStack({
+      assets: {
+        mcpServers: ['registry://mcp_server/acme/pdf-tools@^1.4.1'],
+        cedarPolicyModules: ['registry://cedar_policy_module/acme/force-push@~2.0.0'],
+        skills: ['registry://skill/acme/research@1.0.0'],
+      },
+    });
+    const serialized = getCreateJoinParts(template).join('');
+    expect(serialized).toContain('"mcp_servers":{"L":[{"S":"registry://mcp_server/acme/pdf-tools@^1.4.1"}]}');
+    expect(serialized).toContain('"cedar_policy_modules":{"L":[{"S":"registry://cedar_policy_module/acme/force-push@~2.0.0"}]}');
+    expect(serialized).toContain('"skills":{"L":[{"S":"registry://skill/acme/research@1.0.0"}]}');
+  });
+
+  test('omits asset columns when no assets are pinned', () => {
+    const serialized = getCreateJoinParts(createStack().template).join('');
+    expect(serialized).not.toContain('mcp_servers');
+    expect(serialized).not.toContain('cedar_policy_modules');
+    expect(serialized).not.toContain('"skills"');
+  });
+
+  test('onUpdate also writes asset refs (redeploy of an onboarded repo must not drop them)', () => {
+    const { template } = createStack({
+      assets: {
+        mcpServers: ['registry://mcp_server/acme/pdf-tools@^1.4.1'],
+        cedarPolicyModules: ['registry://cedar_policy_module/acme/force-push@~2.0.0'],
+        skills: ['registry://skill/acme/research@1.0.0'],
+      },
+    });
+    const serialized = getUpdateJoinParts(template).join('');
+    // Regression guard (#246): the onUpdate UpdateExpression previously omitted
+    // the three asset-ref columns, so a redeploy silently dropped them.
+    expect(serialized).toContain('#mcp_servers');
+    expect(serialized).toContain('#cedar_policy_modules');
+    expect(serialized).toContain('#skills');
+    // Only the REMOVE clause of the UpdateExpression — not everything after the
+    // word, which would sweep in ExpressionAttributeNames and match every column.
+    const removeClause = /REMOVE ([^"\\]*)/.exec(serialized)?.[1] ?? '';
+    expect(removeClause).not.toContain('#mcp_servers');
+    expect(removeClause).not.toContain('#cedar_policy_modules');
+    expect(removeClause).not.toContain('#skills');
+  });
+
+  test('onUpdate does NOT remove model_id — the CLI is a sanctioned co-writer of it', () => {
+    // Regression guard for a fix that was WRONG. Clearing `model_id` when a Blueprint
+    // declares none looked symmetric with the asset refs, but onUpdate runs on every
+    // deploy (its parameters embed a synth-time timestamp) and `bgagent repo onboard
+    // --model` deliberately carries the value forward (ADR-017 sanctions both writers).
+    // The clear therefore deleted an operator's CLI pin on every unrelated redeploy,
+    // while the troubleshooting guide prescribes that pin as the fix for a wrong model.
+    const noModel = /REMOVE ([^"\\]*)/.exec(getUpdateJoinParts(createStack().template).join(''))?.[1] ?? '';
+    expect(noModel).not.toContain('#model_id');
+
+    // And a declared override is still written, not merely left alone.
+    const withModel = getUpdateJoinParts(
+      createStack({ agent: { modelId: 'us.anthropic.claude-opus-5' } }).template,
+    ).join('');
+    expect(withModel).toContain('#model_id = :model_id');
+  });
+
+  test('onUpdate REMOVEs asset columns that are now empty (detach on redeploy)', () => {
+    // Only mcpServers pinned: cedar_policy_modules + skills must be REMOVEd so a
+    // redeploy that cleared them detaches the stale DDB refs (#246).
+    const { template } = createStack({
+      assets: { mcpServers: ['registry://mcp_server/acme/pdf-tools@^1.4.1'] },
+    });
+    const serialized = getUpdateJoinParts(template).join('');
+    // mcp_servers is SET (populated); the other two are REMOVEd. Assert on the
+    // exact REMOVE clause so the ExpressionAttributeNames block (which maps all
+    // three names) doesn't confuse the check.
+    expect(serialized).toContain('#mcp_servers = :mcp_servers');
+    expect(serialized).toContain('REMOVE #cedar_policy_modules, #skills');
+    expect(serialized).not.toContain('REMOVE #mcp_servers');
+  });
+
+  test('onUpdate REMOVEs all three asset columns when none are pinned', () => {
+    const { template } = createStack();
+    const serialized = getUpdateJoinParts(template).join('');
+    expect(serialized).toContain('REMOVE #mcp_servers, #cedar_policy_modules, #skills');
+  });
+
+  test('rejects a floating asset ref at synth', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      assets: { mcpServers: ['registry://mcp_server/acme/pdf-tools'] },
+    });
+    expect(() => Template.fromStack(stack)).toThrow(/Invalid assets.mcpServers ref.*INVALID_REGISTRY_REF/);
+  });
+
+  test('rejects a malformed constraint on a skill ref at synth', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      assets: { skills: ['registry://skill/acme/research@latest'] },
+    });
+    expect(() => Template.fromStack(stack)).toThrow(/Invalid assets.skills ref.*INVALID_CONSTRAINT/);
+  });
+
+  test('rejects a ref whose kind does not match its field at synth', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      // A well-formed skill ref, but pinned under mcpServers — must be rejected
+      // so a field typo can't silently activate a different asset class.
+      assets: { mcpServers: ['registry://skill/acme/research@1.0.0'] },
+    });
+    expect(() => Template.fromStack(stack)).toThrow(
+      /Wrong kind for assets.mcpServers ref.*expected a 'mcp_server' ref but got 'skill'/,
+    );
+  });
+
   // --- Chunk 7b: security.approvalGateCap ---------------------------------
 
   test('exposes approvalGateCap as public property when configured', () => {
@@ -416,6 +679,117 @@ describe('Blueprint construct', () => {
     expect(() => Template.fromStack(stack)).toThrow(/Invalid security.approvalGateCap: 3.14.*integer/);
   });
 
+  // --- #748: agent.maxBudgetUsd bounds must match the CLI's 0.01–100 ------
+
+  test('rejects maxBudgetUsd below minimum at synth', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      agent: { maxBudgetUsd: 0 },
+    });
+
+    expect(() => Template.fromStack(stack)).toThrow(/Invalid agent.maxBudgetUsd: 0.*between 0.01 and 100/);
+  });
+
+  test('rejects maxBudgetUsd above maximum at synth', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      agent: { maxBudgetUsd: 100.01 },
+    });
+
+    expect(() => Template.fromStack(stack)).toThrow(/Invalid agent.maxBudgetUsd: 100.01.*between 0.01 and 100/);
+  });
+
+  test('rejects a non-finite maxBudgetUsd at synth', () => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      agent: { maxBudgetUsd: Number.NaN },
+    });
+
+    expect(() => Template.fromStack(stack)).toThrow(/Invalid agent.maxBudgetUsd: NaN.*finite number/);
+  });
+
+  test('accepts maxBudgetUsd boundary values matching the CLI range', () => {
+    const appMin = new App();
+    const stackMin = new Stack(appMin, 'TestStackMin');
+    const tableMin = new dynamodb.Table(stackMin, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+    new Blueprint(stackMin, 'Blueprint', {
+      repo: 'org/min',
+      repoTable: tableMin,
+      agent: { maxBudgetUsd: MAX_BUDGET_USD_MIN },
+    });
+    expect(() => Template.fromStack(stackMin)).not.toThrow();
+
+    const appMax = new App();
+    const stackMax = new Stack(appMax, 'TestStackMax');
+    const tableMax = new dynamodb.Table(stackMax, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+    new Blueprint(stackMax, 'Blueprint', {
+      repo: 'org/max',
+      repoTable: tableMax,
+      agent: { maxBudgetUsd: MAX_BUDGET_USD_MAX },
+    });
+    expect(() => Template.fromStack(stackMax)).not.toThrow();
+  });
+
+  test('blueprint bounds are the SAME constants the task-submit path validates against', () => {
+    // #748 — the whole point of the prop is that a per-repo default and a
+    // per-task override cannot disagree about what is in range. Both must read
+    // ``contracts/constants.json``, not two hand-copied literals.
+    expect(MAX_BUDGET_USD_MIN).toBe(0.01);
+    expect(MAX_BUDGET_USD_MAX).toBe(100);
+  });
+
+  // 2 ** 53 is the first integer the orchestrator would read back from the row as a BigInt.
+  test.each([0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])('rejects memoryTokenBudget %p at synth', (budget) => {
+    const app = new App();
+    const stack = new Stack(app, 'TestStack');
+    const repoTable = new dynamodb.Table(stack, 'RepoTable', {
+      partitionKey: { name: 'repo', type: dynamodb.AttributeType.STRING },
+    });
+
+    new Blueprint(stack, 'Blueprint', {
+      repo: 'org/my-repo',
+      repoTable,
+      agent: { memoryTokenBudget: budget },
+    });
+
+    expect(() => Template.fromStack(stack)).toThrow(`Invalid agent.memoryTokenBudget: ${budget}. Must be an integer between 1 and ${Number.MAX_SAFE_INTEGER}.`);
+  });
+
+  test.each([
+    [1, '1'],
+    [Number.MAX_SAFE_INTEGER, '9007199254740991'],
+  ])('accepts memoryTokenBudget %p', (budget, written) => {
+    const { template } = createStack({
+      agent: { memoryTokenBudget: budget },
+    });
+    expect(getCreateJoinParts(template).join('')).toContain(`"memory_token_budget":{"N":"${written}"}`);
+  });
+
   test('accepts boundary values (min and max)', () => {
     const appMin = new App();
     const stackMin = new Stack(appMin, 'TestStackMin');
@@ -498,14 +872,14 @@ describe('Blueprint construct', () => {
   test('onUpdate includes optional fields in UpdateExpression', () => {
     const { template } = createStack({
       compute: { type: 'ecs' },
-      agent: { modelId: 'anthropic.claude-sonnet-4-6', maxTurns: 50 },
+      agent: { modelId: 'us.anthropic.claude-sonnet-4-6', maxTurns: 50 },
     });
     const parts = getUpdateJoinParts(template);
     const serialized = parts.join('');
     expect(serialized).toContain('#compute_type');
     expect(serialized).toContain('"S":"ecs"');
     expect(serialized).toContain('#model_id');
-    expect(serialized).toContain('"S":"anthropic.claude-sonnet-4-6"');
+    expect(serialized).toContain('"S":"us.anthropic.claude-sonnet-4-6"');
     expect(serialized).toContain('#max_turns');
     expect(serialized).toContain('"N":"50"');
   });
@@ -590,5 +964,115 @@ describe('Blueprint validation', () => {
     });
 
     expect(() => app.synth()).not.toThrow();
+  });
+});
+
+describe('Blueprint agent.modelId validation', () => {
+  const GLOBAL = { bedrockGeoRegion: 'global' };
+
+  function synthError(modelId: string, context?: Record<string, unknown>): string {
+    try {
+      createStack({ agent: { modelId } }, context);
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return '';
+  }
+
+  test('accepts a granted model under the geography the deployment grants', () => {
+    expect(synthError('us.anthropic.claude-opus-5')).toBe('');
+    // The colon of a version suffix does not make an ID an ARN.
+    expect(synthError('us.anthropic.claude-haiku-4-5-20251001-v1:0')).toBe('');
+    expect(synthError('global.anthropic.claude-opus-5', GLOBAL)).toBe('');
+  });
+
+  test('rejects a bare foundation-model ID and names the profile form to use', () => {
+    const error = synthError('anthropic.claude-opus-5', GLOBAL);
+    expect(error).toContain("Invalid agent.modelId: 'anthropic.claude-opus-5'.");
+    expect(error).toContain('bare foundation-model ID');
+    expect(error).toContain("Use the inference-profile ID 'global.anthropic.claude-opus-5'.");
+  });
+
+  test('rejects an unprefixed value that is not a granted model without building a suggestion from it', () => {
+    // `opus` is a Claude Code alias.
+    const error = synthError('opus', GLOBAL);
+    expect(error).toContain("Invalid agent.modelId: 'opus'. It has no geography prefix.");
+    expect(error).toContain("Use 'global.<model-id>' with a model this deployment grants (");
+    expect(error).toContain('anthropic.claude-opus-5-5');
+    expect(error).not.toContain("'global.opus'");
+    expect(synthError('anthropic.example-ungranted-model', GLOBAL))
+      .toContain("Use 'global.<model-id>' with a model this deployment grants (");
+  });
+
+  test('rejects another geography than the one the deployment grants, naming both', () => {
+    const error = synthError('us.anthropic.claude-opus-5', GLOBAL);
+    expect(error).toContain("a 'us' inference profile");
+    expect(error).toContain("grants 'global' profiles");
+    expect(error).toContain("Use 'global.anthropic.claude-opus-5'.");
+    expect(synthError('global.anthropic.claude-opus-5')).toContain("grants 'us' profiles");
+  });
+
+  test('reads a hyphenated geography as one prefix', () => {
+    expect(synthError('us-gov.anthropic.claude-opus-5', GLOBAL))
+      .toContain("a 'us-gov' inference profile, but this deployment grants 'global' profiles");
+  });
+
+  test('rejects a model the deployment does not grant and lists what it grants', () => {
+    const error = synthError('global.anthropic.example-ungranted-model', GLOBAL);
+    expect(error).toContain("'anthropic.example-ungranted-model' is not a model this deployment grants");
+    expect(error).toContain('anthropic.claude-opus-5-5');
+    expect(error).toContain("'bedrockModels' context");
+    expect(synthError('global.anthropic.claude-opus-5[1m]', GLOBAL))
+      .toContain("'anthropic.claude-opus-5[1m]' is not a model this deployment grants");
+  });
+
+  test('reads the granted set from the bedrockModels context', () => {
+    const context = {
+      bedrockModels: ['anthropic.claude-opus-5-5', 'anthropic.claude-haiku-5-5', 'anthropic.example-added'],
+    };
+    expect(synthError('us.anthropic.example-added', context)).toBe('');
+    // The override replaces the default list, so a default it leaves out is not granted.
+    expect(synthError('us.anthropic.claude-sonnet-4-6', context))
+      .toContain("'anthropic.claude-sonnet-4-6' is not a model this deployment grants");
+  });
+
+  test('rejects two geography prefixes and names the single-prefix form', () => {
+    const error = synthError('global.us.anthropic.claude-opus-5', GLOBAL);
+    expect(error).toContain("two geography prefixes ('global.' then 'us.')");
+    expect(error).toContain("Use one: 'global.anthropic.claude-opus-5'.");
+    expect(synthError('global.us.opus', GLOBAL)).toContain("Use one: 'global.<model-id>'.");
+  });
+
+  test('rejects a geography prefix with no model after it', () => {
+    expect(synthError('global.', GLOBAL)).toContain('geography prefix with no model after it');
+  });
+
+  test('rejects surrounding whitespace, which would be written as given', () => {
+    expect(synthError('global.anthropic.claude-opus-5 ', GLOBAL)).toContain('surrounding whitespace');
+    expect(synthError(' global.anthropic.claude-opus-5', GLOBAL)).toContain('surrounding whitespace');
+  });
+
+  test('rejects the ARN of a profile as an ARN, not as a bare ID', () => {
+    const error = synthError(
+      'arn:aws:bedrock:us-east-1:111122223333:inference-profile/global.anthropic.claude-opus-5-5',
+      GLOBAL,
+    );
+    expect(error).toContain('It is an ARN.');
+    expect(error).toContain("Use the inference-profile ID 'global.<model-id>'");
+    expect(error).not.toContain('bare foundation-model ID');
+  });
+
+  test('rejects a token, which cannot be checked at synth', () => {
+    const error = synthError(Lazy.string({ produce: () => 'global.anthropic.claude-opus-5' }), GLOBAL);
+    expect(error).toContain('unresolved token');
+    expect(error).not.toContain('bare foundation-model ID');
+  });
+
+  test('reads the context only for a Blueprint that pins a model', () => {
+    // An unknown geography is reported by the grant sites. A Blueprint without a model
+    // must not report it as well; one with a model cannot be checked without it.
+    const unknownGeo = { bedrockGeoRegion: 'usa' };
+    expect(() => createStack(undefined, unknownGeo)).not.toThrow();
+    expect(synthError('us.anthropic.claude-opus-5', unknownGeo)).toContain("'bedrockGeoRegion' must be one of");
   });
 });

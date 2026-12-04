@@ -45,7 +45,7 @@ interface BlueprintProps {
   repo: string;                        // "owner/repo"
   repoTable: dynamodb.ITable;
   compute?: {
-    type?: 'agentcore' | 'ecs';        // default: 'agentcore'
+    type?: 'agentcore' | 'ecs' | 'lambda-microvm'; // inherits first deployed backend
     runtimeArn?: string;
     config?: Record<string, unknown>;
   };
@@ -79,7 +79,15 @@ interface BlueprintProps {
 }
 ```
 
-At deploy time, the construct creates a CDK custom resource that writes (PutItem) the `RepoConfig` record with `status: 'active'`. When removed from the stack, it soft-deletes (`status: 'removed'`). Redeploying with updated props overwrites the record.
+At deploy time, the construct creates a CDK custom resource that writes the `RepoConfig` record:
+
+- **Create** (the first deploy of the construct): `PutItem` writes the whole record with `status: 'active'` and every override the Blueprint declares. It replaces a record that already exists for the repo.
+- **Update** (every later deploy): `UpdateItem` sets `status: 'active'`, `updated_at` and every override the Blueprint declares. It removes the registry asset lists (`mcp_servers`, `cedar_policy_modules`, `skills`) that the Blueprint does not declare, and leaves every other attribute as it is.
+- **Delete** (the construct is removed from the stack): `UpdateItem` soft-deletes the record (`status: 'removed'`).
+
+A redeploy therefore does not overwrite the record. An override that was deleted from the Blueprint keeps its last value: a deleted `agent.maxBudgetUsd` is still the repo's default budget, and a deleted `agent.modelId` still selects the old model. This holds for every override except the asset lists: `compute_type`, `runtime_arn`, `model_id`, `max_turns`, `max_budget_usd`, `memory_token_budget`, `system_prompt_overrides`, `github_token_secret_arn`, `poll_interval_ms`, `build_command`, `lint_command`, `egress_allowlist`, `cedar_policies` and `approval_gate_cap`. An empty string or an empty list does not clear one either.
+
+The update is selective on purpose. `bgagent repo onboard` writes the same record ([ADR-017](../decisions/ADR-017-operator-cli-repo-onboarding.md)), and the update runs on every deploy: if it cleared what the Blueprint does not declare, an unrelated deploy would delete a value an operator set with the CLI, such as a model pin. So a Blueprint owns the attributes it declares, which every deploy writes again, and the three asset lists. Any other attribute stays as its last writer left it. To clear one, see [Removing a per-repo override](../guides/USER_GUIDE.md#removing-a-per-repo-override).
 
 ### RepoConfig schema
 
@@ -118,12 +126,12 @@ From lowest to highest priority:
 
 | Field | Default | Source |
 |---|---|---|
-| `compute_type` | `agentcore` | Platform constant |
+| `compute_type` | First deployed backend (`agentcore` with legacy context) | Ordered `DEPLOYED_COMPUTE_TYPE` list on the orchestrator; `ComputeTypes`, `ComputeSubstrate` and `ComputeDeploymentMode` outputs for CLI discovery |
 | `runtime_arn` | Stack-level env var | CDK stack props |
-| `model_id` | Claude Sonnet 4 | CDK stack props |
+| `model_id` | `global.anthropic.claude-opus-5-5` | injected by the stack as `ANTHROPIC_MODEL` from `bedrockGeoRegion`; `agent/src/config.py` holds the no-env fallback — see [Model configuration](../guides/DEVELOPER_GUIDE.md#model-configuration) |
 | `max_turns` | 100 | Platform constant |
-| `max_budget_usd` | None (unlimited) | - |
-| `memory_token_budget` | 2000 | Platform constant |
+| `max_budget_usd` | None (unlimited) | No platform default by design — a global ceiling would kill long tasks mid-change. Set a per-repo default with Blueprint `agent.maxBudgetUsd` (`0.01`–`100`, validated at synth) or per task with `--max-budget` / `max_budget_usd`. See [Per-repo overrides](../guides/USER_GUIDE.md#per-repo-overrides) for the complete list of surfaces a budget can come from |
+| `memory_token_budget` | 2000 | Platform constant (`DEFAULT_MEMORY_TOKEN_BUDGET` in `cdk/src/handlers/shared/memory.ts`). Set a per-repo value with Blueprint `agent.memoryTokenBudget` (a positive integer, validated at synth); there is no per-task override |
 | `github_token_secret_arn` | Stack-level secret | CDK stack props |
 | `poll_interval_ms` | 30000 | Orchestrator constant |
 
@@ -135,7 +143,7 @@ The orchestrator reads `RepoConfig` at task time. Each pipeline step consumes sp
 |---|---|
 | `load-blueprint` | `compute_type`, `custom_steps`, `step_sequence` |
 | `admission-control` | `status` (defense-in-depth) |
-| `hydrate-context` | `github_token_secret_arn`, `system_prompt_overrides` |
+| `hydrate-context` | `github_token_secret_arn`, `system_prompt_overrides`, `memory_token_budget` |
 | `pre-flight` | `github_token_secret_arn` |
 | `start-session` | `compute_type`, `runtime_arn`, `model_id`, `max_turns`, `max_budget_usd` |
 | `await-agent-completion` | `poll_interval_ms` |
@@ -145,7 +153,7 @@ The orchestrator reads `RepoConfig` at task time. Each pipeline step consumes sp
 
 Blueprints customize the orchestrator pipeline through three progressively powerful layers. See [ORCHESTRATOR.md](./ORCHESTRATOR.md) for how the framework enforces invariants regardless of customization.
 
-> **Implementation status:** Only **Layer 1** is shipped today. The Blueprint construct's `pipeline` prop currently exposes a single override, `pollIntervalMs` (`cdk/src/constructs/blueprint.ts`); there is no `customSteps`/`stepSequence` support, no `CustomStepConfig`/`StepRef` wiring, and no `INVALID_STEP_SEQUENCE` validation in code. **Layer 2 (Lambda-backed custom steps)** and **Layer 3 (custom step sequences)** below describe a planned design — see the "Blueprint custom steps and step sequences" item in [ROADMAP.md](../guides/ROADMAP.md). The interfaces and validation rules in those subsections are forward-looking, not current behavior.
+> **Implementation status:** Only **Layer 1** is shipped today. The Blueprint construct's `pipeline` prop currently exposes a single override, `pollIntervalMs` (`cdk/src/constructs/blueprint.ts`); there is no `customSteps`/`stepSequence` support, no `CustomStepConfig`/`StepRef` wiring, and no `INVALID_STEP_SEQUENCE` validation in code. **Layer 2 (Lambda-backed custom steps)** and **Layer 3 (custom step sequences)** below describe a planned design — tracked as [GitHub issues](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues). The interfaces and validation rules in those subsections are forward-looking, not current behavior.
 
 ### Layer 1: Parameterized strategies
 
@@ -239,7 +247,7 @@ interface ComputeStrategy {
 }
 ```
 
-The `agentcore` strategy implements `startSession` via `invoke_agent_runtime`, `pollSession` via re-invocation with sticky routing, and `stopSession` via `stop_runtime_session`. Alternative strategies (e.g. `ecs`) implement the same interface. The backend is selected per repo via `compute_type` in the Blueprint.
+The `agentcore` strategy implements `startSession` via `invoke_agent_runtime`, `pollSession` via re-invocation with sticky routing, and `stopSession` via `stop_runtime_session`. Alternative strategies (e.g. `ecs`) implement the same interface. The deployment selects one or more backends with `compute_types`. A Blueprint `compute_type` override must name one of them; omit the override to inherit the first backend in the list. Legacy `compute_type` deployment contexts continue to include AgentCore as the default. See [Compute](./COMPUTE.md#selecting-and-changing-the-backend) before changing an existing deployment.
 
 ## Re-onboarding
 

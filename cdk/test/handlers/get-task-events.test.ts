@@ -64,6 +64,10 @@ const EVENT_ITEMS = [
     event_type: 'session_started',
     timestamp: '2025-03-15T10:31:00Z',
     metadata: { session_id: 'sess-1' },
+    // Correlation envelope (#245) stamped on post-creation events.
+    user_id: 'user-123',
+    repo: 'org/repo',
+    trace_id: 'a'.repeat(32),
   },
 ];
 
@@ -134,6 +138,21 @@ describe('get-task-events handler', () => {
     // task_id should be stripped from event data
     expect(body.data[0].task_id).toBeUndefined();
     expect(body.pagination.has_more).toBe(false);
+  });
+
+  test('passes through the correlation envelope (#245), omitting absent fields', async () => {
+    const result = await handler(makeEvent());
+    const body = JSON.parse(result.body);
+    // task_created predates the envelope → no correlation fields.
+    expect(body.data[0]).not.toHaveProperty('user_id');
+    expect(body.data[0]).not.toHaveProperty('repo');
+    expect(body.data[0]).not.toHaveProperty('trace_id');
+    // session_started carries the full envelope.
+    expect(body.data[1]).toMatchObject({
+      user_id: 'user-123',
+      repo: 'org/repo',
+      trace_id: 'a'.repeat(32),
+    });
   });
 
   test('returns 401 when user is not authenticated', async () => {
@@ -250,6 +269,22 @@ describe('get-task-events handler', () => {
     expect(queryInput.ExclusiveStartKey).toBeUndefined();
   });
 
+  test('lower-case ?after is normalized to upper-case before the DDB query', async () => {
+    // ``isValidUlid`` accepts lower-case callers, but stored event_ids are
+    // upper-case Crockford Base32 and DDB compares raw bytes (lower-case sorts
+    // after upper-case). Without normalization a lower-case cursor would be
+    // "greater than" every stored id and silently return zero events.
+    const event = makeEvent({ queryStringParameters: { after: VALID_AFTER.toLowerCase() } });
+    await handler(event);
+
+    const queryInput = MockQueryCommand.mock.calls[0][0];
+    expect(queryInput.KeyConditionExpression).toBe('task_id = :tid AND event_id > :after');
+    expect(queryInput.ExpressionAttributeValues).toEqual({
+      ':tid': 'task-1',
+      ':after': VALID_AFTER, // upper-cased, not the lower-case input
+    });
+  });
+
   test('both after and next_token → after wins + WARN logged', async () => {
     const stdoutWrite = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
@@ -311,6 +346,27 @@ describe('get-task-events handler', () => {
     // No after filter applied.
     expect(queryInput.KeyConditionExpression).toBe('task_id = :tid');
     expect(queryInput.ExpressionAttributeValues).toEqual({ ':tid': 'task-1' });
+  });
+
+  test('a valid next_token is the ExclusiveStartKey of the query', async () => {
+    const key = { task_id: 'task-1', event_id: '01KQH5Y3F7Z6C0E1D2B3A4G5H6' };
+    const token = Buffer.from(JSON.stringify(key)).toString('base64');
+
+    const result = await handler(makeEvent({ queryStringParameters: { next_token: token } }));
+
+    expect(result.statusCode).toBe(200);
+    expect(MockQueryCommand.mock.calls[0][0].ExclusiveStartKey).toEqual(key);
+  });
+
+  test('returns 400 for a next_token that cannot be decoded', async () => {
+    // A token that lost its end. Taken for no token, it restarted the events at the
+    // first page with status 200, and the client took that page for the next one.
+    const cut = Buffer.from('{"task_id":"task-1').toString('base64');
+    const result = await handler(makeEvent({ queryStringParameters: { next_token: cut } }));
+
+    expect(result.statusCode).toBe(400);
+    expect(JSON.parse(result.body).error).toMatchObject({ code: 'VALIDATION_ERROR', message: 'Invalid next_token.' });
+    expect(mockSend).not.toHaveBeenCalled();
   });
 
   test('neither after nor next_token preserves original from-beginning behavior', async () => {

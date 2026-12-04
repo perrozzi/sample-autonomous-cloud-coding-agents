@@ -1,12 +1,9 @@
 ---
-title: Cedar hitl gates
+title: "Cedar HITL Approval Gates"
 ---
-
-# Cedar HITL Approval Gates
 
 > **Status:** Core implemented; this document remains the authoritative design reference.
 > **Companion:** [`INTERACTIVE_AGENTS.md`](/sample-autonomous-cloud-coding-agents/architecture/interactive-agents) §9.3 (pointing here), §7 (state machine).
-> **Visual:** [`/sample-autonomous-cloud-coding-agents/diagrams/phase3-cedar-hitl.drawio`](/sample-autonomous-cloud-coding-agents/diagrams/phase3-cedar-hitl.drawio) (12 pages; supplemented by inline Mermaid diagrams below).
 > **Design locked:** 2026-04-23 (Sam ↔ assistant discussion).
 > **Rev:** 5 (2026-05-06 — fold in parallel adversarial + advocate review of the timeout design: late-approval re-read on TIMED_OUT ConditionCheckFailed; user-visible timeout-cap milestones; ceiling-shrink milestone; Runtime JWT bound verified as auto-refreshed IAM; three new tuning metrics; explicit off-hours trade-off section; notification-delivery-failure boundary. IMPL-24 through IMPL-28 added.).
 > **Implementation:** Core shipped. The 3-outcome engine (`agent/src/policy.py`), default policy sets (`agent/policies/hard_deny.cedar`, `agent/policies/soft_deny.cedar`), approval Lambdas (`cdk/src/handlers/{approve-task,deny-task,get-pending,get-policies}.ts`) wired into `cdk/src/constructs/task-api.ts` (routes `/tasks/{id}/approve`, `/deny`, `/pending`, `/repos/{repo_id}/policies`), the cross-engine parity fixtures (`contracts/cedar-parity/`), and the exact engine pins are all on `main`. §15's task list is preserved as a historical implementation record; see the note at the top of §15 for what (if anything) remains unbuilt.
@@ -134,7 +131,7 @@ Settled during the 2026-04-23 design discussion and extended after the 2026-04-2
 | 12 | **Ownership encoded in ConditionExpression, not fetch-then-check** | `ApproveTaskFn` / `DenyTaskFn` use `TransactWriteItems` with ConditionExpressions on both tables (ownership on TaskApprovalsTable, state on TaskTable). Authorization and state transition are atomic. |
 | 13 | **Per-task approval-gate cap: default 50, per-blueprint configurable, fail-task on exceed** | Terminal circuit breaker against denial-loop storms and prompt-injection abuse. Default 50 is an order-of-magnitude estimate (not empirically derived); blueprints override via `security.approvalGateCap` (bounded 1 ≤ N ≤ 500). The cache-memory bound is decoupled: recent-decision cache is independently capped at 50 entries regardless of `approvalGateCap` (§12.8, §12.9). Re-evaluation criteria for the default codified as an IMPL item. |
 | 14 | **Per-minute approval-creation rate limit: 20/task, per-container best-effort** | Agent-side throttle independent of per-task lifetime cap. Counter is in-process; on container restart the counter resets but the per-task approval-gate cap (decision #13) + reconciler still bound total damage (§6.5, §13.6). |
-| 15 | **Recent-decision cache: deny an identical (tool, input) for 60s after DENIED/TIMED_OUT** | Prevents naïve retry-loop amplification on the same destructive action. Cache is session-scoped (in-process); container restart clears it. Accepted as a threat-model caveat. Cache memory is independently bounded at 50 entries regardless of `approvalGateCap` — decoupling cache sizing from UX cap (§12.8, §12.9). |
+| 15 | **Recent-decision cache: deny an identical (tool, input) for 60s after DENIED/TIMED_OUT, and any input of a denied (tool, rule) for 60s after DENIED** | Prevents naïve retry-loop amplification on the same destructive action. A DENIED outcome is also recorded per matching rule, so a variation of the denied call that the same rule gates is denied without a new request; TIMED_OUT stays input-scoped, because a timeout is not a refusal. Cache is session-scoped (in-process); container restart clears it. Accepted as a threat-model caveat. Cache memory is independently bounded at 50 entries regardless of `approvalGateCap` — decoupling cache sizing from UX cap (§12.8, §12.9). |
 | 16 | **Denial reason sanitized in the Lambda, before persisting** | `DenyTaskFn` runs `output_scanner` on the reason before writing to DDB. The agent never sees unscanned text. |
 | 17 | **`tool_input_preview` stripped of ANSI/control characters at agent-side write + CLI render** | Defense in depth against approver-confusion attacks where a prompt-injected tool input overwrites the CLI prompt with a different command. |
 | 18 | **Deny-as-steering injected via Stop hook `between_turns_hooks`, NOT via `permissionDecisionReason` (best-effort)** | Reuses the validated Phase-2 nudge mechanism. `<user_denial>` XML block wrapped by the same `_xml_escape` utility. Because the denial hook runs AFTER the cancel-wins hook, denial injection is best-effort on cancelled tasks; `permissionDecisionReason` on the SDK return is the guaranteed surface (§4 step 25b, §6.5). |
@@ -148,7 +145,7 @@ Settled during the 2026-04-23 design discussion and extended after the 2026-04-2
 
 ## 4. End-to-end request flow
 
-Narrative walk-through of the happy path. Sequence diagrams in [phase3-cedar-hitl.drawio pages 3-6](/sample-autonomous-cloud-coding-agents/diagrams/phase3-cedar-hitl.drawio), supplemented by the round-trip Mermaid below.
+Narrative walk-through of the happy path. Sequence diagrams in the round-trip Mermaid below.
 
 ### Setup (task start)
 
@@ -283,7 +280,7 @@ Narrative walk-through of the happy path. Sequence diagrams in [phase3-cedar-hit
 24. Agent's poll reads the `APPROVED` row on next tick (within 2-5s).
 25. Hook executes decision in this order:
     - a. **Atomic resume transition**: `TransactWriteItems` — TaskTable `status = :running, REMOVE awaiting_approval_request_id WHERE status = :awaiting AND awaiting_approval_request_id = :rid`. If this fails (likely because user cancelled during the poll gap), hook skips allowlist mutation and returns DENY with reason `"task no longer awaiting approval"`.
-    - b. **Allowlist mutation** (only if `scope != "this_call"`): `PolicyEngine._allowlist.add(scope)`. Synchronously logged.
+    - b. **Allowlist mutation** (only if `scope != "this_call"`): `PolicyEngine._allowlist.add(...)`. `tool_type_session` and `tool_group_session` name no tool, so the hook translates them first: `tool_type_session` adds `tool_type:<tool of the approved call>` (here `tool_type:Bash`), and `tool_group_session` adds `tool_group:<group>` for each group that tool is in (`file_write` for `Write` and `Edit`). For a tool that is in no group, `tool_group_session` adds nothing and the approval covers that call only. Every other scope (`all_session`, `bash_pattern:...`, `rule:...`) is added as it is. Synchronously logged.
     - c. **Milestone emission** (best-effort): `approval_granted` to both writers.
     - d. **Return to SDK**: `{"permissionDecision": "allow"}`.
 26. SDK runs the tool. Stream shows:
@@ -324,7 +321,7 @@ sequenceDiagram
     Hook->>Approvals: poll with ConsistentRead
     Approvals-->>Hook: status APPROVED
     Hook->>Approvals: TransactWriteItems, TaskTable to RUNNING
-    Hook->>Engine: allowlist.add(scope) if scope is not this_call
+    Hook->>Engine: allowlist.add for the scope (step 25b) if it is not this_call
     Hook-->>Agent: permissionDecision allow
     Note over Stop: (not used on approval path)
 ```
@@ -347,15 +344,15 @@ If instead the user runs `bgagent deny <task_id> <req_id> --reason "use --force-
 - Hook execution order:
   - a. Atomic resume transition to RUNNING (same as approve path).
   - b. **Best-effort denial injection** into agent context via the Phase-2 `between_turns_hooks` registry. The hook queues a synthetic `<user_denial nudge_id="..." timestamp="..." request_id="...">sanitized reason</user_denial>` block for the next Stop-seam injection. The `_denial_between_turns_hook` is registered AFTER `_nudge_between_turns_hook` (which itself runs after `_cancel_between_turns_hook`) — so on a task that is simultaneously denied and cancelled, the cancel short-circuits both the nudge and denial readers and the steering text does NOT reach the model. This is acceptable because:
-    - The SDK's `permissionDecisionReason` on the hook return (step d) is the guaranteed steering surface — the model always sees a terse "User denied: see next turn context for details" hint even when the between-turns injection is pre-empted by cancel.
+    - The SDK's `permissionDecisionReason` on the hook return (step d) is the guaranteed steering surface — the model always sees the user's reason and the stop-language of step d, even when the between-turns injection is pre-empted by cancel.
     - On a cancelled task, the agent turn terminates anyway; there is no "next turn" for the between-turns injection to act on.
     - Queued denial rows remain in DDB with status=DENIED for the 90-day audit window, so operators can retrospectively see what the user said even when the model didn't receive it.
   - c. Milestone emission: `approval_denied` (best-effort; the audit record in TaskEventsTable owned by `DenyTaskFn` is authoritative).
-  - d. Return to SDK: `{"permissionDecision": "deny", "permissionDecisionReason": "<sanitized reason, truncated to 500 chars>"}`. This is the guaranteed surface — included directly as the SDK's rejection hint so the model sees the user's intent even when the Stop-seam injection is pre-empted.
+  - d. Return to SDK: `{"permissionDecision": "deny", "permissionDecisionReason": "AUTHORITATIVE DENY from human reviewer: <sanitized reason> (matching rule: <rule_id>). Do NOT retry this class of action with trivial variations; …"}`, with `permissionDecisionReason` held to 500 chars. This is the guaranteed surface — included directly as the SDK's rejection hint so the model sees the user's intent even when the Stop-seam injection is pre-empted. The stop-language, from "Do NOT retry" on, answers issue #113: given a bare reason, the agent retried the denied rule with variations until it ran out of turns. When the text would exceed 500 chars, the user's reason is shortened and the stop-language is kept. A TIMED_OUT gate returns its plain reason, without stop-language.
 
 Why the dual path: the Claude Agent SDK's `permissionDecisionReason` reaches the model as a tool-call-rejected system hint, which the model treats as a reason-to-retry-differently signal. The Phase-2 `between_turns_hooks` mechanism injects the denial as authoritative user context, which is richer and more steerable. We use both because neither alone is sufficient: `permissionDecisionReason` is always delivered but is a terse hint; the between-turns injection is richer but can be pre-empted by a concurrent cancel. Together they cover the matrix of (tool denied, task cancelled) × (next turn runs, next turn doesn't).
 
-**Scenario (finding #2):** A user at 3:47 AM is fighting an agent that's spiraling on a bad merge. They mash `bgagent deny 01KPW... 01KPR... --reason "stop trying to rebase, just abandon the branch"` into Terminal B, hit enter, then immediately run `bgagent cancel 01KPW...` in Terminal C because the agent is clearly lost. DenyTaskFn's transaction lands first, flipping the approval to DENIED. The agent's PreToolUse hook is already deep in the poll loop. A microsecond later the cancel arrives — the `_cancel_between_turns_hook` fires on the next Stop seam and sets the cancel flag, which short-circuits every subsequent between-turns producer including our `_denial_between_turns_hook`. The user's reason text never reaches the model as an injected turn. If we relied only on the between-turns path, the agent would have seen a bare rejection with no reason. Because `permissionDecisionReason` is set independently (step 25d) with a truncated copy of the sanitized reason, the model still receives "User denied: stop trying to rebase, just abandon the branch" at the SDK boundary. The DenyTaskFn DDB write persists the full reason for the audit log regardless of which surface the model saw. No guaranteed-context surface is lost; the stronger between-turns injection is acknowledged as best-effort.
+**Scenario (finding #2):** A user at 3:47 AM is fighting an agent that's spiraling on a bad merge. They mash `bgagent deny 01KPW... 01KPR... --reason "stop trying to rebase, just abandon the branch"` into Terminal B, hit enter, then immediately run `bgagent cancel 01KPW...` in Terminal C because the agent is clearly lost. DenyTaskFn's transaction lands first, flipping the approval to DENIED. The agent's PreToolUse hook is already deep in the poll loop. A microsecond later the cancel arrives — the `_cancel_between_turns_hook` fires on the next Stop seam and sets the cancel flag, which short-circuits every subsequent between-turns producer including our `_denial_between_turns_hook`. The user's reason text never reaches the model as an injected turn. If we relied only on the between-turns path, the agent would have seen a bare rejection with no reason. Because `permissionDecisionReason` is set independently (step 25d) with a truncated copy of the sanitized reason, the model still receives "AUTHORITATIVE DENY from human reviewer: stop trying to rebase, just abandon the branch …" at the SDK boundary. The DenyTaskFn DDB write persists the full reason for the audit log regardless of which surface the model saw. No guaranteed-context surface is lost; the stronger between-turns injection is acknowledged as best-effort.
 
 ---
 
@@ -550,7 +547,7 @@ Per the sentinel trick (see §6.2), `invoke_tool` matches on the real tool-name 
 
 Because `CreateTaskFn` needs to validate `rule:<id>` pre-approvals against the target repo's actual policy set, we ship a **shared policy-parsing library** used in both places:
 
-- `cdk/src/handlers/shared/cedar-policy.ts` — thin wrapper around `@cedar-policy/cedar-wasm@4.10.0` for TypeScript
+- `cdk/src/handlers/shared/cedar-policy.ts` — thin wrapper around `@cedar-policy/cedar-wasm@4.12.0` for TypeScript
 - `agent/src/policy.py` — the full engine, using `cedarpy`
 
 Both consume the blueprint's `security.cedarPolicies` section. `CreateTaskFn` loads the target repo's blueprint (via the existing `RepoTable` store), concatenates with the built-in policies, parses via `cedar.policyToJson()` (TypeScript; §15.6), and extracts `rule_id` + `tier` annotations. `--pre-approve rule:X` is validated:
@@ -891,8 +888,11 @@ async def pre_tool_use_hook(hook_input, tool_use_id, ctx, *,
         return _deny("task no longer awaiting approval")
 
     if outcome.status == "APPROVED":
-        if outcome.scope and outcome.scope != "this_call":
-            engine._allowlist.add(outcome.scope)
+        # this_call adds nothing. tool_type_session and tool_group_session
+        # become tool_type:<tool_name> and tool_group:<group of tool_name>
+        # (§4 step 25b); every other scope is added as it is.
+        for grant in _allowlist_scopes(outcome.scope or "this_call", tool_name):
+            engine._allowlist.add(grant)
         _emit("approval_granted", {"request_id": request_id,
                                    "scope": outcome.scope or "this_call",
                                    "decided_at": outcome.decided_at})
@@ -1032,7 +1032,7 @@ Identical shape with `decision: "deny"` and optional `reason`:
 
 `DenyTaskFn`:
 1. Auth check (Cognito JWT); extract `sub` verbatim as `caller_user_id`
-2. Run `output_scanner.scan(reason)` — redacts AWS keys, GitHub PATs, API tokens, etc. from the reason text before persisting
+2. Run `output_scanner.scan` on the first 20,000 characters of the reason (ten times the stored length, so that the time of the scan does not grow with the size of the request) — redacts AWS keys, GitHub PATs, API tokens, etc. from the reason text before persisting
 3. Truncate sanitized reason to 2000 chars (matches Phase 2 nudge limit for consistency)
 4. Atomic cross-table `TransactWriteItems` (same shape as approve — ApprovalsTable flip + TaskTable state guard)
 5. Write audit event to TaskEventsTable
@@ -1136,7 +1136,7 @@ Rate-limited 30/min/user; cached 5min per repo in-Lambda.
 
 ### 7.7 `GET /v1/pending` — list pending approvals across user's active tasks
 
-Returns all approvals with `status=PENDING` owned by the caller. Backing index: `user_id-status-index` GSI on `TaskApprovalsTable` (see §10.1).
+Returns the caller's approvals with `status=PENDING` whose window (`created_at + timeout_s`) has not passed, at most 100. A row can stay `PENDING` after its window when the agent could not close it; it is left out. Backing index: `user_id-status-index` GSI on `TaskApprovalsTable` (see §10.1).
 
 **Request**: `GET /v1/pending` with Cognito auth.
 
@@ -1160,9 +1160,9 @@ Returns all approvals with `status=PENDING` owned by the caller. Backing index: 
 }
 ```
 
-**Rate limit**: 10 requests per minute per user. Backed by the GSI so the query is a single `Query` (not `Scan`) on `user_id = :caller AND status = :pending`. See §10.1 and finding #8 scenario below.
+**Rate limit**: 60 requests per minute per user (one a second: the operator console polls this route every 10 s in each visible window). Backed by the GSI so the read is a `Query` (not a `Scan`) on `user_id = :caller AND status = :pending`, repeated only while a page of 100 rows holds requests whose window has passed, for at most 20 pages. See §10.1 and finding #8 scenario below.
 
-**Scenario (finding #8):** A power user has `watch -n1 bgagent pending` running in a tmux pane so they see incoming approvals. They also have a second terminal open and a shell script that polls `bgagent pending --output json` every 2 seconds. Without a GSI, each `GET /v1/pending` call translates to a DDB `Scan` with `FilterExpression user_id = :caller AND status = :pending` — a full table scan that touches every approval row for every task in the account, not just the caller's. At 3 calls per 2 seconds across both terminals, plus the 1-per-second `watch`, the user generates 4-5 Scans per second. TaskApprovalsTable has a burst capacity of some hundreds of RCUs; sustained Scans can exhaust it, starving actual agent poll-loops of capacity. Now imagine 20 concurrent power users in a 50-user org — the table throttles, agent polls start timing out, unrelated tasks stall in AWAITING_APPROVAL waiting for reads that never come. With the GSI, each query targets the user's partition and scans at most the user's own pending rows (typically 0-3 items). The 10/min/user rate limit is an additional belt-and-suspenders but the GSI makes it mostly unnecessary. Cost: one additional GSI on the table — an acceptable DDB cost at these volumes.
+**Scenario (finding #8):** A power user has `watch -n1 bgagent pending` running in a tmux pane so they see incoming approvals. They also have a second terminal open and a shell script that polls `bgagent pending --output json` every 2 seconds. Without a GSI, each `GET /v1/pending` call translates to a DDB `Scan` with `FilterExpression user_id = :caller AND status = :pending` — a full table scan that touches every approval row for every task in the account, not just the caller's. At 3 calls per 2 seconds across both terminals, plus the 1-per-second `watch`, the user generates 4-5 Scans per second. TaskApprovalsTable has a burst capacity of some hundreds of RCUs; sustained Scans can exhaust it, starving actual agent poll-loops of capacity. Now imagine 20 concurrent power users in a 50-user org — the table throttles, agent polls start timing out, unrelated tasks stall in AWAITING_APPROVAL waiting for reads that never come. With the GSI, each query targets the user's partition and scans at most the user's own pending rows (typically 0-3 items). The 60/min/user rate limit is an additional belt-and-suspenders but the GSI makes it mostly unnecessary. Cost: one additional GSI on the table — an acceptable DDB cost at these volumes.
 
 ---
 
@@ -1256,7 +1256,7 @@ Pending approvals (3):
   ...
 ```
 
-Picking one (`bgagent approve` or `bgagent deny` with the listed IDs) is straightforward. At ≥20 pending approvals the output becomes noisy and pagination or filtering is warranted — this is deferred to future work (§17) given that the per-task `approvalGateCap` (decision #13, default 50) and per-user 10-RPM rate-limit on the endpoint both bound expected volumes well below 20 simultaneous approvals per user in practice. See finding #16.
+Picking one (`bgagent approve` or `bgagent deny` with the listed IDs) is straightforward. At ≥20 pending approvals the output becomes noisy and pagination or filtering is warranted — this is deferred to future work (§17) given that the per-task `approvalGateCap` (decision #13, default 50) and per-user 60-RPM rate-limit on the endpoint both bound expected volumes well below 20 simultaneous approvals per user in practice. See finding #16.
 
 Shell completion (tab-complete task_id + request_id from `bgagent pending` output) is also future work.
 
@@ -1328,6 +1328,8 @@ t=45m:  Task #1 completes. count → 9. Bob can submit task #11.
 AgentCore Runtime's `maxLifetime = 28800s` (8h) is an absolute timer from session start. It does NOT pause during `AWAITING_APPROVAL`.
 
 This has a concrete implication: the hook computes an `effective_timeout` bounded by `maxLifetime - remaining - CLEANUP_MARGIN_120S`. If the task has been running 7h55m and hits a soft-deny gate, the effective timeout might be clamped to a much shorter value than the task default. Below the 30s floor → immediate DENY with reason `"insufficient lifetime"`.
+
+**Lambda MicroVM suspension (ADR-021 P3).** A MicroVM waiting on a gate may be suspended, which freezes the agent's monotonic clock. The gate therefore expires at `min(monotonic budget, created_at + timeout_s)`, evaluated on every poll and on `/resume`, and the row stores `deadline_epoch` so approve/deny reject a decision after the wall-clock deadline. The orchestrator wakes the worker 60 s before that deadline, so a timeout is recorded by the same agent that created the request. The 8-hour `maximumDurationInSeconds` includes suspended time and still bounds the session, exactly as `maxLifetime` does above.
 
 ### 9.6 Stranded-approval reconciliation
 
@@ -1573,7 +1575,7 @@ Extend `TaskDashboard` (`cdk/src/constructs/task-dashboard.ts`). These are read-
 **New tuning metrics (Fix 6 / IMPL-28).** These exist so operators can distinguish between the four failure modes that all surface as "timeout" on naive dashboards (users slow vs default too tight vs ceiling clipping vs notifications broken). All metrics live in namespace `ABCA/Cedar-HITL` and are published by `ApprovalMetricsPublisherFn` — a dedicated Lambda that consumes `TaskEventsTable` streams as consumer #2 alongside the existing `FanOutConsumer` and emits CloudWatch EMF. This keeps `TaskEventsTable` the single source of truth; the metric schema is owned by the publisher Lambda so future dashboard iterations don't require agent redeploys.
 
 - **`ApprovalTimeoutClipRate`** (percentage, MathExpression over two counters): rate of approvals whose effective timeout was clipped below the requested value, bucketed by `reason` dimension (`rule_annotation`, `maxLifetime_ceiling`, `runtime_jwt_ceiling`, plus an `unknown` surface-bucket for any future reason value the publisher hasn't been taught about). Computed as `IF(requested > 0, 100 * clipped / requested, 0)` so a period with zero approvals renders as 0 rather than NaN (silent gap). Backing EMF counters: `ClippedApprovalCount` (dim: `reason`) on `approval_timeout_capped`, `ApprovalRequestCount` on `approval_requested`. A sustained non-zero `rule_annotation` rate means blueprints are clipping user-supplied timeouts; a sustained `maxLifetime_ceiling` rate means tasks are hitting gates too late in their life.
-- **`ApprovalTimeoutBreakdown`** (histogram, p50 / p90 / p99 of the raw `TimedOutEffectiveTimeout` metric, unit Seconds, dimension `rule_id`). On timed-out approvals only, the `effective_timeout_s` that was actually configured. Separates "the timeout was 30s, obviously the user couldn't respond" from "the timeout was 600s and the user really was unavailable". The `rule_id` dimension is normalized against an allowlist of well-known rules (e.g. `force_push_any`, `write_credentials`); unknown rules collapse to `other`, empty rule sets to `none` — bounding custom-metric cardinality cost. Sourced from `approval_timed_out` events (`created_at` + `effective_timeout_s` + `matching_rule_ids` all propagated onto the event in Chunk 8a so the publisher is stateless).
+- **`ApprovalTimeoutBreakdown`** (histogram, p50 / p90 / p99 of the raw `TimedOutEffectiveTimeout` metric, unit Seconds, dimension `rule_id`). On timed-out approvals only, the `effective_timeout_s` that was actually configured. Separates "the timeout was 30s, obviously the user couldn't respond" from "the timeout was 600s and the user really was unavailable". The `rule_id` dimension is normalized against an allowlist of well-known rules (e.g. `force_push_any`, `write_credentials`); unknown rules collapse to `other`, empty rule sets to `none` — bounding custom-metric cardinality cost. When several rules of the list matched, the value is the one that stands first in the list's order, whatever order the engine reported them in: `force_push_main`, `force_push_any`, `push_to_protected_branch`, `write_credentials`, `write_env_files`. The publisher writes each value twice: once with the `rule_id` dimension and once without dimensions. The widget's p50 / p90 / p99 read the one without dimensions, because CloudWatch does not aggregate a custom metric across dimensions. Sourced from `approval_timed_out` events (`created_at` + `effective_timeout_s` + `matching_rule_ids` all propagated onto the event in Chunk 8a so the publisher is stateless).
 - **`ApprovalDecisionLatency`** (p50 / p90 / p99 of `ApprovalDecisionLatencyMs`, unit Milliseconds, dimension `outcome ∈ {approved, denied, timed_out}`): `decided_at − created_at`. Split by outcome so operators can see "users ARE responding, just slowly" vs "users aren't responding at all". When `created_at` is absent on an outcome event (legacy shape or a container predating Chunk 8a), the publisher skips the emit + counts a `MetricEmitSkipped{reason: missing_created_at}` rather than emitting `latency=0` (which would poison the percentile widgets).
 
 **Observability-of-observability.** The publisher Lambda emits two meta-metrics so a silent failure in the publisher path is itself observable:
@@ -1589,20 +1591,29 @@ Extend `TaskDashboard` (`cdk/src/constructs/task-dashboard.ts`). These are read-
 
 Every `agent_milestone("approval_*")` event carries `trace_id` / `span_id`. A span `hitl.approval_wait` brackets the PreToolUse poll loop: `span.duration = decided_at - created_at`. `hitl.approval_race_loss` emitted when the agent's local timeout fired <5s before a late user decision (useful for tuning).
 
-### 11.5 CloudWatch alarms — deferred (notification-channel gated)
+### 11.5 CloudWatch alarms
 
-Operator-facing CloudWatch alarms that would page on:
+**DLQ-depth alarms (shipped):** CloudWatch alarms on `ApproximateNumberOfMessagesVisible >= 1` (5-min period, Maximum statistic, `treatMissingData: NOT_BREACHING`) are deployed for:
+
+- **FanOutConsumer DLQ** — poison-pill DynamoDB Stream records that failed three consecutive Lambda invocations.
+- **ApprovalMetricsPublisher DLQ** — same failure mode for the metrics-publisher consumer.
+- **GitHubScreenshotIntegration processor DLQ** — failed async invocations of the screenshot pipeline (same threshold-1 shape).
+
+These alarms transition to `ALARM` state in CloudWatch and appear in the console/dashboard, providing operator visibility into silent record loss, and prevent poison records from accumulating silently for the full 14-day DLQ retention window.
+
+**Notification channel wiring (shipped, issue #629):** All three DLQ-depth alarms above are wired to a stack-wide SNS topic via `alarm.addAlarmAction(new SnsAction(topic))`. The topic is provisioned by the reusable `OperationalAlerts` construct (`cdk/src/constructs/operational-alerts.ts`) and its ARN is exported as the `OperationalAlertsTopicArn` stack output.
+
+- **Encryption.** The topic is encrypted with a **customer-managed KMS key**, not the AWS-managed `alias/aws/sns` key. This is load-bearing: CloudWatch cannot publish to a topic on the AWS-managed key (its key policy can't be edited to grant the `cloudwatch.amazonaws.com` service principal `kms:Decrypt` / `kms:GenerateDataKey*`), so the alarm action would fail silently at delivery. The CMK grants CloudWatch exactly those actions.
+- **Delivery target (configurable).** Pass `-c alertEmail=ops@example.com` at deploy to create an email subscription (AWS sends a confirmation link that must be clicked). With no context set, the topic ships with no subscription — operators subscribe Slack / PagerDuty / email manually against the exported topic ARN. Delivery is not hard-coded.
+
+**Additional alarms (not yet shipped):** The following remain deferred (each is a rate/latency condition that needs metric-math or composite-alarm design beyond the threshold-1 DLQ shape); now that the notification channel exists they can be wired to the same `OperationalAlerts` topic as separate follow-ups:
+
 - High approval-timeout rate (users not responding, notifications broken)
 - Tasks stuck in AWAITING_APPROVAL beyond `timeout_s + 60s` (reconciler failure)
 - High approval-write failure rate (DDB throttled or IAM drift)
 - Approval-gate cap hit (suspicious retry loop)
-- Publisher / fanout DLQ non-empty (persistent consumer-side poison pills)
 - `MetricEmitSkipped` sustained > 0 (publisher schema mismatch — agent / publisher version skew)
 - `MetricsPublisherHeartbeat` flat-line (publisher pipeline broken)
-
-…are **out of scope for v1** because the project does not yet have a notification channel (Slack / PagerDuty / SNS topic / email distribution list) configured for operational alerts. Adding alarms without a notification channel produces CloudWatch widgets that nobody sees — no safety benefit.
-
-**Plumbing status (post-Chunk 8):** the supporting metric data now flows as native CloudWatch metrics in namespace `ABCA/Cedar-HITL` via `ApprovalMetricsPublisherFn` (§11.3). Alarm wiring becomes a per-threshold `cloudwatch.Alarm` + `SnsAction`; no additional metric-extraction infra is needed. The remaining gap is the SNS topic + subscriber wiring itself — when that lands, the alarms above are a small bounded follow-up (not a multi-PR metrics build-out as they were pre-Chunk-8).
 
 ---
 
@@ -1700,9 +1711,15 @@ Defense in depth: rows written before the agent-side sanitization landed (if any
 
 After a DENIED or TIMED_OUT outcome, the engine caches `(tool_name, tool_input_sha256)` for 60s. The agent's next identical tool call auto-denies without a new approval request. This blocks the naïve retry-loop case where an agent receives a deny and immediately re-invokes the identical command.
 
+After a DENIED outcome the engine also caches `(tool_name, rule_id)` for each rule that gated the call, in a second map with the same 60s TTL and its own bound of 50 entries (§12.9). Another call of that tool that one of those rules gates auto-denies whatever its input. These entries are consulted after the allowlist, so they do not refuse a call that an approval given in the meantime covers (for example with scope `rule:<rule_id>`). The `policy_decision` event of such a hit names the rule in `matched_rule_id`.
+
+This blocks the retry with variations. In end-to-end testing an agent answered a deny by re-issuing the denied command with another branch name and other flags until it ran out of turns (issue #113). A TIMED_OUT outcome is not recorded per rule. The user was away, which is not a refusal.
+
 **Honest framing of what the cache does and does not defend:**
 - **Does block:** verbatim retry loops (agent sees deny, retries identical command within 60s).
-- **Does not block:** input-variation attacks. Whitespace differences, flag reordering, trailing slashes, or path equivalents all produce different SHA-256 keys. A motivated adversary (or a model whose sampling varies retries for unrelated reasons) bypasses the cache trivially. v1 does NOT normalize inputs — exact-match only, to avoid the bug surface a normalizer introduces.
+- **Does block, after DENIED:** variations of the denied call that the same rule still gates (another branch name, flag reordering, whitespace), within 60s.
+- **Does not block:** input variations after TIMED_OUT, and variations after DENIED that reach the gate through another rule or another tool. Whitespace differences, flag reordering, trailing slashes, or path equivalents all produce different SHA-256 keys, and a timeout records no rule. A motivated adversary (or a model whose sampling varies retries for unrelated reasons) gets a new approval request for each variation; `approvalGateCap` bounds how many (§12.9). v1 does NOT normalize inputs — exact-match only, to avoid the bug surface a normalizer introduces.
+- **Does not block:** retries after the 60s window. The denial text tells the agent not to retry the class of action (§4, "Denial with steering text"); once the entries have expired nothing enforces it, and the next call the rule gates opens a new approval request.
 - **Does not block:** legitimate retries. If the user denies at turn 3 with "build the Makefile target first" and the agent legitimately needs the same command at turn 5 after doing so, the cache still returns DENY. The agent has no way to distinguish cache-deny from Cedar-deny in v1. This is an accepted UX tradeoff; the 60s TTL keeps the penalty short.
 
 Cache is NOT populated on APPROVED (don't want to cache-block a just-approved call).
@@ -1725,7 +1742,7 @@ See finding #3 scenario in §6.2 for the concrete failure pattern. If operator t
   - Cache memory bound = engine resource limit (how much memory can the cache consume). These were conflated in earlier revisions (cache was "bounded by the 50-gate cap"); the coupling was coincidental and fragile. Decoupling them means raising one knob does not silently scale the other.
 - Per-minute rate limit: 20 approval-row writes, **per-container best-effort** (counter resets on restart; see §13.6). Exceeded → fail-closed deny on the gate that tripped it.
 - Fan-out notification cap: 10 approval-related messages per user per minute. Exceeded → messages dropped (logged).
-- `GET /v1/pending`: 10 requests/min/user (§7.7, finding #8).
+- `GET /v1/pending`: 60 requests/min/user (§7.7, finding #8).
 
 These caps bound the worst-case behavior of a compromised account or prompt-injected agent. See finding #10 scenario (§13.6) for the per-minute rate limit's behavior under container restart.
 
@@ -1817,7 +1834,7 @@ The scenario is bounded by the polling cadence (2-5s ticks) and DDB's strongly-c
 
 ### 13.13 Runtime JWT expiry during approval wait
 
-**Context in this codebase (verified 2026-05-06).** The AgentCore Runtime container authenticates outbound AWS API calls (DynamoDB, Secrets Manager, etc.) via the container's IAM role, which the SDK resolves through the instance-metadata-service equivalent and auto-refreshes transparently. There is no user-presented JWT with a short rolling expiry consumed by the container's own API calls — `grep -rn -iE 'runtime.jwt|jwt.refresh|token_expiry' agent/src/` returns nothing (only `token_usage` for LLM billing and `GITHUB_TOKEN` for git operations). AgentCore Runtime invocation on the Lambda side uses sigv4 via `InvokeAgentRuntimeCommand` (see `cdk/src/handlers/shared/strategies/agentcore-strategy.ts`) — also auto-refreshed AWS credentials, not a user JWT. The "Runtime-JWT" label in §4 step 6 and the phase3-cedar-hitl.drawio diagrams refers to the **caller-facing SSE auth** (Terminal A's Cognito ID token presented to API Gateway to stream task events) — it does not authenticate the container's own DDB writes.
+**Context in this codebase (verified 2026-05-06).** The AgentCore Runtime container authenticates outbound AWS API calls (DynamoDB, Secrets Manager, etc.) via the container's IAM role, which the SDK resolves through the instance-metadata-service equivalent and auto-refreshes transparently. There is no user-presented JWT with a short rolling expiry consumed by the container's own API calls — `grep -rn -iE 'runtime.jwt|jwt.refresh|token_expiry' agent/src/` returns nothing (only `token_usage` for LLM billing and `GITHUB_TOKEN` for git operations). AgentCore Runtime invocation on the Lambda side uses sigv4 via `InvokeAgentRuntimeCommand` (see `cdk/src/handlers/shared/strategies/agentcore-strategy.ts`) — also auto-refreshed AWS credentials, not a user JWT. The "Runtime-JWT" label in §4 step 6 and the sequence diagrams below refers to the **caller-facing SSE auth** (Terminal A's Cognito ID token presented to API Gateway to stream task events) — it does not authenticate the container's own DDB writes.
 
 **Therefore, for v1: no separate Runtime JWT expiry term is required in the ceiling computation.** The `maxLifetime` term (AgentCore's hard lifetime of 8h) is the only upper bound we control; IAM credentials refresh automatically within that window. The ceiling definition in decision #6 stands as `min(1h, maxLifetime_remaining - cleanup_margin)`.
 
@@ -1857,6 +1874,36 @@ flowchart LR
 ```
 
 Every exceptional branch terminates in DENY. The only path to ALLOW is the happy path through a valid approval or pre-approval — no failure mode accidentally approves.
+
+### 13.16 Observable blocker signal (#251)
+
+When the agent cannot make progress for an **environmental** reason — a missing secret, an egress denial, an unreachable dependency, or a fail-closed *policy-engine error* (as opposed to an intentional hard-deny) — it emits a typed, machine-readable **`agent_blocked`** progress event instead of silently burning turns or failing opaquely. This is distinct from the HITL `AWAITING_APPROVAL` pause (§11): that pause is for *policy* decisions a human must make; a blocker is for *environmental* faults the platform or agent can diagnose or (where safe) fix.
+
+A blocker does **not** introduce a new task status. Blockers surface as events during `RUNNING`; the terminal outcome stays `FAILED` (or `COMPLETED` if self-remediation succeeds), just with precise classification.
+
+**Blocker taxonomy (closed set).** The kind set is defined once, agent-side, in `agent/src/progress_writer.py` (`BLOCKER_KINDS`), and mirrored by the CDK error classifier (`cdk/src/handlers/shared/error-classifier.ts`). Keep all three — code, classifier, and this table — in lockstep.
+
+| kind | meaning | retryable | remediation posture |
+|---|---|---|---|
+| `missing_secret` | a required secret was never wired into the blueprint | no | report the exact secret name; never acquire |
+| `egress_denied` | a connection to a non-allowlisted host was blocked | no | report the exact host to allowlist; never widen egress |
+| `dependency_unreachable` | transient failure reaching a dependency/registry | yes | bounded retry with backoff, then report |
+| `policy_fail_closed` | Cedar engine error/unavailable (NOT an intentional hard-deny — see §13.4, §13.15) | no | report; distinct from hard-deny |
+| `auth_failure` | credential present but rejected | no | report; no self-heal (reserved — no v1 detection site) |
+| `unknown_environmental` | environmental fault not otherwise classified | no | report best-effort detail (fallback only) |
+
+**`agent_blocked` event metadata schema:** `{ kind, detail, remediation_hint, retryable: bool, resource?: str }`. `detail` and `remediation_hint` are truncated to the standard preview cap (§10.1).
+
+**Canonical terminal-reason contract (single source of truth).** When a blocker reaches finalization, the agent's `TaskResult.error` carries a canonical string so the orchestrator's `failTask` persists it verbatim and the classifier can attach a precise remedy:
+
+```
+BLOCKED[<kind>]: <detail>
+BLOCKED[<kind>]: <detail> (resource: <resource>)   # when a resource is named
+```
+
+`format_blocker_reason(kind, detail, resource=None)` in `agent/src/progress_writer.py` produces this string (and `formatBlockerReason` in `cdk/src/handlers/shared/error-classifier.ts` is the orchestration-side twin for reasons written directly by the platform, e.g. a missing secret detected during hydration); the classifier keys on the `BLOCKED[<kind>]` prefix (case-insensitively) and separately extracts the `(resource: …)` segment so the operator-facing remedy names the exact secret or host — the two are matched independently rather than one end-anchored regex, so a reason wrapped with trailing text or a stack trace by `failTask` still yields the resource (e.g. "wire the secret `OPENAI_API_KEY` into the blueprint", "allowlist the domain `registry.npmjs.org` in the DNS Firewall"). `auth_failure` and `unknown_environmental` are in the closed enum but have no v1 detection site — reserved so callers and the classifier can handle them without a follow-up enum change.
+
+**Bounded self-remediation (safe-by-default).** For `dependency_unreachable` only, repo setup retries the exact same network command (`git clone` / PR-branch `git fetch`) with capped exponential backoff (`run_cmd_with_backoff` in `agent/src/shell.py`) when the failure signature looks transient (DNS blip, registry 5xx / 429, connection reset). Each retry emits an auditable `agent_blocked` event; on exhaustion the task fails with the canonical `dependency_unreachable` reason. Permanent failures (auth denied, repo not found) fail fast without retry. A **DNS name-resolution failure that names a host** (`could not resolve host: <host>`, `getaddrinfo ENOTFOUND <host>`) bails out of backoff immediately — it is not retried and emits no `dependency_unreachable` events — and is reclassified as a non-retryable `egress_denied` naming that host: a name that cannot be resolved is a firewalled / non-existent endpoint, and retrying never helps. A transient **TCP-connect** failure to an otherwise-reachable host (`failed to connect to <host> … connection timed out`) and a host-*less* name-resolution blip (`temporary failure in name resolution`) both stay retryable; if a TCP failure persists past the retries it is still reclassified to `egress_denied` at exhaustion. Either way the setup path and the PostToolUse egress detector reach a consistent verdict. `missing_secret` and `egress_denied` are **report-only, never self-healed** — remediation is scope-preserving by construction: it re-invokes the same command with the same credentials and DNS rules, granting no new scope and mutating no IAM policy or egress allowlist. Model-issued installs (`npm install` in a Bash tool call) cannot be retried in-hook under the Agent SDK — PostToolUse fires post-execution — so they are only *reported* as blockers, not retried.
 
 ---
 
@@ -2016,7 +2063,8 @@ t=300.5s   outcome rebuilt: Decided(status=APPROVED, scope=..., decided_at=...)
 t=300.5s   agent_milestone: approval_late_win {outcome: APPROVED,
                                reason: "user decision landed during TIMED_OUT write"}
 t=300.6s   _transact_resume: TaskTable AWAITING_APPROVAL → RUNNING (atomic)
-t=300.7s   allowlist.add("tool_type_session"); milestone approval_granted
+t=300.7s   allowlist.add("tool_type:Bash"), which is what tool_type_session
+           stands for after a Bash call; milestone approval_granted
 t=300.8s   return {"permissionDecision": "allow"} to SDK
 t=300.9s   SDK runs Bash: git push --force origin feature-x
 t=302.5s   ◀ Bash: remote: Force pushed. New SHA abc123.
@@ -2062,7 +2110,7 @@ See §17.18 for the off-hours escalation future-work primitive, and §13.14 for 
 
 ## 15. Implementation plan
 
-> **Status note (post-implementation):** The v1 core described below is **shipped on `main`** — the 3-outcome engine, hard/soft default policy sets, the approval/deny/pending/policies Lambdas and their API routes, and the cross-engine parity contract all exist and are tested. The task list and scenarios in this section are retained as the historical design-and-build record; treat them as descriptive of what was built rather than as outstanding work. Items still explicitly deferred are tracked in §15.1 ("Future work — polish") and §17 (e.g. CLI inline streaming prompt, `approve --defer` / allowlist revocation, CloudWatch alarm plumbing, persistent recent-decision cache, persistent per-minute rate limit).
+> **Status note (post-implementation):** The v1 core described below is **shipped on `main`** — the 3-outcome engine, hard/soft default policy sets, the approval/deny/pending/policies Lambdas and their API routes, and the cross-engine parity contract all exist and are tested. The task list and scenarios in this section are retained as the historical design-and-build record; treat them as descriptive of what was built rather than as outstanding work. Items still explicitly deferred are tracked in §15.1 ("Future work — polish") and §17 (e.g. CLI inline streaming prompt, `approve --defer` / allowlist revocation, the additional CloudWatch alarms of §11.5, persistent recent-decision cache, persistent per-minute rate limit).
 
 ### 15.1 Milestone structure
 
@@ -2078,7 +2126,7 @@ See §17.18 for the off-hours escalation future-work primitive, and §13.14 for 
 **Future work — polish (tracked in §17):**
 - CLI inline streaming prompt (UX research first)
 - `approve --defer` / allowlist revocation (`bgagent revoke-approval`)
-- CloudWatch alarm plumbing (§11.5) — deferred until an operational notification channel is available
+- ~~CloudWatch alarm SNS notification wiring (§11.5) — DLQ-depth alarms ship without an action target; add `SnsAction` once a notification channel is provisioned~~ — **shipped (issue #629):** all three DLQ-depth alarms are wired to the `OperationalAlerts` SNS topic (§11.5)
 - More soft-deny policies in the default set based on real usage
 - Persistent recent-decision cache (if container-restart telemetry justifies it)
 - Persistent per-minute rate limit (if restart amplification becomes significant)
@@ -2090,7 +2138,7 @@ See §17.18 for the off-hours escalation future-work primitive, and §13.14 for 
 | # | Package | File | Change |
 |---|---|---|---|
 | 1 | agent | Spike | Validate cedarpy.policies_to_json_str() returns annotations. Confirm `diagnostics.reasons` shape for multi-match. If API diverges, update §6 before proceeding. |
-| 2 | mise + agent + cdk | `mise.toml`, `agent/pyproject.toml`, `cdk/package.json` | Pin `cedarpy==4.8.0` (agent) and `@cedar-policy/cedar-wasm==4.10.0` (cdk). The two bindings are intentionally on different version lines — verified compatible via the parity fixtures, not required to be equal. Both pinned exactly, not `^` or `~` — decision #23 / finding #1. |
+| 2 | mise + agent + cdk | `mise.toml`, `agent/pyproject.toml`, `cdk/package.json` | Pin `cedarpy==4.12.2` (agent) and `@cedar-policy/cedar-wasm==4.12.0` (cdk). The binding version strings need not be equal; the pair is verified compatible via the parity fixtures. Both pinned exactly, not `^` or `~` — decision #23 / finding #1. |
 | 3 | agent + cdk | `contracts/cedar-parity/*.json` (shared fixture dir; follows precedent set by `contracts/memory-hash-vectors.json`) | Golden-file parity fixtures: `(policy_set, input) → {decision, matching_rule_ids}`. Agent side loads via `cedarpy`; Lambda side via `cedar-wasm`. Divergence fails CI. |
 | 4 | agent | `src/policy.py` | Extend `PolicyDecision` (outcome/timeout_s/severity/matching_rule_ids/allowed-property). Split `_DEFAULT_POLICIES` into hard + soft. Add annotation parsing. Implement `ApprovalAllowlist` + `RecentDecisionCache` (50-entry LRU cap, independent of `approvalGateCap`). Load-time validation (rule_id uniqueness, tier mismatch, annotation floor, 64 KB cap, disable-list hard-deny rejection, `approvalGateCap` bounds check `1 ≤ N ≤ 500`). `PolicyEngine.__init__` accepts `approval_gate_cap` sourced from blueprint (default 50). |
 | 5 | agent | `policies/hard_deny.cedar` (new) | Migrate current hard-deny rules + add DROP TABLE. Annotations. |
@@ -2103,7 +2151,7 @@ See §17.18 for the off-hours escalation future-work primitive, and §13.14 for 
 | 12 | cdk | `src/handlers/approve-task.ts` (new) | POST /approve with cross-table `TransactWriteItems` (ownership + task-state) + audit event (finding #7). |
 | 13 | cdk | `src/handlers/deny-task.ts` (new) | POST /deny with output_scanner sanitization + cross-table `TransactWriteItems` + audit event. |
 | 14 | cdk | `src/handlers/get-policies.ts` (new) | GET /v1/repos/{repo}/policies. |
-| 15 | cdk | `src/handlers/get-pending.ts` (new) | GET /v1/pending with GSI-backed Query + 10 RPM rate limit. |
+| 15 | cdk | `src/handlers/get-pending.ts` (new) | GET /v1/pending with GSI-backed Query + 60 RPM rate limit. |
 | 16 | cdk | `src/handlers/shared/types.ts` | ApprovalRequest/Response/DenyRequest + Scope union + extended CreateTaskRequest. |
 | 17 | cdk | `src/handlers/shared/response.ts` | New error codes (REQUEST_NOT_FOUND, REQUEST_ALREADY_DECIDED, TASK_NOT_AWAITING_APPROVAL). |
 | 18 | cdk | `src/constructs/task-api.ts` | Wire /approve, /deny, /repos/{}/policies, /pending routes. Grants. |
@@ -2231,12 +2279,13 @@ Rollout steps:
 
 ### 15.6 Shared Cedar parsing — cross-engine parity contract
 
-The agent runtime uses Python [`cedarpy@4.8.0`](https://pypi.org/project/cedarpy/); the Lambda side (`CreateTaskFn`, `ApproveTaskFn`, `DenyTaskFn`, `GetPoliciesFn`) uses [`@cedar-policy/cedar-wasm@4.10.0`](https://www.npmjs.com/package/@cedar-policy/cedar-wasm) — AWS's official WASM-compiled Cedar engine. Same Rust core, two bindings. Because these engines evolve independently, we ship a **parity contract** (decision #23, finding #1) to catch drift before deploy.
+The agent runtime uses Python [`cedarpy@4.12.2`](https://pypi.org/project/cedarpy/); the Lambda side (`CreateTaskFn`, `ApproveTaskFn`, `DenyTaskFn`, `GetPoliciesFn`) uses [`@cedar-policy/cedar-wasm@4.12.0`](https://www.npmjs.com/package/@cedar-policy/cedar-wasm) — AWS's official WASM-compiled Cedar engine. Same Rust core, two bindings. Because these engines evolve independently, we ship a **parity contract** (decision #23, finding #1) to catch drift before deploy.
 
-**Version pinning.** Both engines are pinned exactly (not `^` or `~`) in the monorepo's canonical manifest files. The two bindings are deliberately on **different version lines** — they are NOT required to be equal. `cedarpy` and `cedar-wasm` follow independent release cadences over the shared Cedar Rust core, and the currently-shipped pins (`cedarpy==4.8.0` ↔ `@cedar-policy/cedar-wasm==4.10.0`) are an intentional, tested-compatible skew: the parity fixtures in `contracts/cedar-parity/` are what certify that this specific pair produces identical `(decision, matching_rule_ids)` on every fixture. The rule is "move together and re-verify parity when you bump either side," not "keep the version strings equal."
-- `agent/pyproject.toml`: `cedarpy==4.8.0`
-- `cdk/package.json`: `"@cedar-policy/cedar-wasm": "4.10.0"`
+**Version pinning.** Both engines are pinned exactly (not `^` or `~`) in the monorepo's canonical manifest files. The two bindings are deliberately on **different version lines** — they are NOT required to be equal. `cedarpy` and `cedar-wasm` follow independent release cadences over the shared Cedar Rust core, and the currently-shipped pins (`cedarpy==4.12.2` ↔ `@cedar-policy/cedar-wasm==4.12.0`, both on the Cedar 4.12.0 core) are a tested-compatible pair: the parity fixtures in `contracts/cedar-parity/` are what certify that this specific pair produces identical `(decision, matching_rule_ids)` on every fixture. The rule is "move together and re-verify parity when you bump either side," not "keep the version strings equal."
+- `agent/pyproject.toml`: `cedarpy==4.12.2`
+- `cdk/package.json`: `"@cedar-policy/cedar-wasm": "4.12.0"`
 - `mise.toml` documents the pinned versions in a comment for operator visibility
+- `contracts/cedar-parity/engines/versions.json` names the pair the fixtures were verified against. `cdk/test/constructs/cedar-wasm-layer.test.ts` (part of `mise //cdk:test`, so of the build) fails unless `cdk/package.json`, `cdk/layers/cedar-wasm/package.json` and `agent/pyproject.toml` each pin exactly that version, so an engine bump is always an edit to that file as well
 
 **Lambda layer packaging** (finding #5). The cedar-wasm package is 4.1 MB unzipped. Shipping it in the deployment bundle of each of the 4 policy Lambdas would consume ~16 MB of unzipped bundle size — manageable on its own but leaves little room for AWS SDK + other deps as the codebase grows, and threatens the Lambda 250 MB unzipped limit under realistic growth. Solution: package cedar-wasm as a **Lambda layer** (`cedar-wasm-layer.ts`, task #10 in §15.2), attached to each policy Lambda. This reduces each Lambda's deployment bundle to just the handler code + thin wrapper around the layer import. Policy Lambdas are configured with ≥ 512 MB memory to accommodate WASM module instantiation under concurrent invocation (measured under 100-concurrent bursts in §15.3 Lambda memory tests).
 
@@ -2283,13 +2332,15 @@ flowchart LR
 
 When policy authors upgrade either engine, the parity fixture must be re-generated (a small helper script dumps decisions from both engines; the human confirms the change is intentional).
 
-**Scenario (finding #1, illustrative):** This example uses hypothetical versions (e.g. cedarpy `4.10.1` → `4.11.0`) to show the *class* of bug the parity contract catches; it does not describe the real shipped pins (which are the intentional `cedarpy==4.8.0` ↔ `cedar-wasm==4.10.0` skew documented above). The point is that closeness of version strings — even within the same minor line — is no guarantee of behavioral parity, which is exactly why the golden fixtures, not the version numbers, are the source of truth. A platform engineer runs `mise run deps:update` which bumps cedarpy from 4.10.1 to 4.11.0. They notice cedar-wasm is still 4.10.0 but assume it's fine because both say "4.x". Between these versions, cedarpy added support for a new `context has` operator that cedar-wasm doesn't yet have. A new blueprint soft-deny rule uses `context has "approved_context"`. On deploy:
+**What the parity fixtures do not cover.** Each fixture carries its own policy text, so the parity tests compare the two engines and do not exercise the rules shipped in `agent/policies/`. Those are pinned by `agent/tests/test_policy_builtin_rules.py`: for each built-in rule its tier, the calls it must catch (each evaluated for every task type) and one similar call it must leave alone. Removing a rule, moving it to the softer tier, limiting it to some task types or narrowing one of its patterns fails that test.
+
+**Scenario (finding #1, illustrative):** This example uses hypothetical versions (e.g. cedarpy `4.10.1` → `4.11.0`) to show the *class* of bug the parity contract catches; it does not describe the real shipped pins (`cedarpy==4.12.2` ↔ `cedar-wasm==4.12.0`, documented above). The point is that closeness of version strings — even within the same minor line — is no guarantee of behavioral parity, which is exactly why the golden fixtures, not the version numbers, are the source of truth. A platform engineer bumps cedarpy by hand from 4.10.1 to 4.11.0. They notice cedar-wasm is still 4.10.0 but assume it's fine because both say "4.x". Between these versions, cedarpy added support for a new `context has` operator that cedar-wasm doesn't yet have. A new blueprint soft-deny rule uses `context has "approved_context"`. On deploy:
 - Agent-side `PolicyEngine.__init__` parses the rule successfully; engine loads normally.
 - `CreateTaskFn` on the Lambda side calls cedar-wasm `policyToJson()` — it throws: `ParseError: unknown operator 'has' at line 3`.
 - User submits a task against that repo. `CreateTaskFn` crashes mid-validation. Error message: "500 Internal Server Error" (because the Lambda didn't handle the upstream parse error gracefully).
 - Users cannot submit any task on the affected repo until someone notices.
 
-Under the parity-contract regime, the `mise run deps:update` → CI build runs the parity test, which loads a fixture using `context has` — the cedar-wasm side throws; the test fails; CI is red. The engineer sees the failure BEFORE deploying, pins both engines to the same minor, and files an upstream ticket to track the cedar-wasm feature gap. Users never experience the broken deploy. The parity contract caught a class of bug that unit tests can't, because unit tests test each engine in isolation. Version pinning alone would not have helped — the engineer had to notice the version mismatch manually, and humans miss things during dependency updates. The golden file is the forcing function.
+Under the parity-contract regime, the CI build of that bump runs the parity test, which loads a fixture using `context has` — the cedar-wasm side throws; the test fails; CI is red. The engineer sees the failure BEFORE deploying, pins both engines to the same minor, and files an upstream ticket to track the cedar-wasm feature gap. Users never experience the broken deploy. The parity contract caught a class of bug that unit tests can't, because unit tests test each engine in isolation. Version pinning alone would not have helped — the engineer had to notice the version mismatch manually, and humans miss things during dependency updates. The golden file is the forcing function.
 
 **Core `cedar-wasm` functions used by the design:**
 
@@ -2400,7 +2451,7 @@ Items from the design reviews not captured above as design changes — to be add
 
 **IMPL-20** (review 2026-05-06 finding #13): Milestone naming — avoid `approval_decided` as an umbrella event. Use the specific outcome names (`approval_granted` / `approval_denied` / `approval_timed_out` / `approval_stranded`). The authoritative audit event from Lambda is `approval_decision_recorded` (not "decided") and remains unique. `approval_decision_recorded` ≠ `approval_decided`; they are distinct events serving different purposes (Lambda audit vs agent milestone). Implementation should grep to confirm no stale `approval_decided` references exist in code or docs.
 
-**IMPL-21** (review 2026-05-06 finding #16): `bgagent pending` UX at ≥20 pending approvals (pagination, filtering, interactive selector) is future work. Current tree output with 10 RPM endpoint rate limit + `approvalGateCap` (decision #13, default 50) bounds expected pending count well below 20 per user in practice. Track in §17.
+**IMPL-21** (review 2026-05-06 finding #16): `bgagent pending` UX at ≥20 pending approvals (pagination, filtering, interactive selector) is future work. Current tree output with 60 RPM endpoint rate limit + `approvalGateCap` (decision #13, default 50) bounds expected pending count well below 20 per user in practice. Track in §17.
 
 **IMPL-22** (review 2026-05-07 gate-cap tightening): Emit telemetry to enable re-evaluation of the `approvalGateCap` default. Required signals:
 - CloudWatch metric: `ApprovalGateCount` (per-task histogram, dimension: blueprint_id).
@@ -2419,7 +2470,7 @@ The intent here is to make 50 a **measurable** default, not a frozen one.
 
 **IMPL-27** (review 2026-05-06 timeout adversarial review, Fix 5): The container's AWS API calls authenticate via IAM role (auto-refreshed by the SDK), not a separate user-presented JWT. No Runtime JWT expiry term is required in the ceiling computation for v1 (verified by `grep -rn -iE 'runtime.jwt|jwt.refresh|token_expiry' agent/src/` returning no results; AgentCore Runtime invocation uses sigv4 via `InvokeAgentRuntimeCommand`, also auto-refreshed). If the auth model changes (e.g. a future design introduces a container-held user JWT for end-to-end caller attribution), the ceiling MUST be extended to `min(1h, maxLifetime_remaining - 120s, runtime_jwt_expiry - 120s)`. Review this IMPL whenever the container's auth shape changes. See §13.13.
 
-**IMPL-28** (review 2026-05-06 timeout adversarial review, Fix 6; updated 2026-05-08 with Chunk 8 Option E architecture): Add three new CloudWatch metrics to `TaskDashboard` in namespace `ABCA/Cedar-HITL` to distinguish between the four failure modes that all surface as "timeout": `ApprovalTimeoutClipRate` (percentage, dimension: `reason`), `ApprovalTimeoutBreakdown` (histogram of `effective_timeout_s` on timed-out approvals, dimension: `rule_id`), and `ApprovalDecisionLatency` (p50/p90/p99, dimension: `outcome ∈ {approved, denied, timed_out}`). Metrics are published by `ApprovalMetricsPublisherFn` — a dedicated Lambda consumer of `TaskEventsTable` streams that emits CloudWatch EMF on every approval milestone. `TaskEventsTable` remains the single source of truth; the publisher owns the metric schema so future dashboard iterations do not require agent redeploys. Dashboard widget layout: ClipRate + Breakdown side-by-side above DecisionLatency (full row), so operators can tell at a glance whether "timeout" is a policy problem, a sizing problem, a UX problem, or a notification problem. See §11.3.
+**IMPL-28** (review 2026-05-06 timeout adversarial review, Fix 6; updated 2026-05-08 with Chunk 8 Option E architecture): Add three new CloudWatch metrics to `TaskDashboard` in namespace `ABCA/Cedar-HITL` to distinguish between the four failure modes that all surface as "timeout": `ApprovalTimeoutClipRate` (percentage, dimension: `reason`), `ApprovalTimeoutBreakdown` (histogram of `effective_timeout_s` on timed-out approvals, dimension: `rule_id`, and once more without dimensions for the widget), and `ApprovalDecisionLatency` (p50/p90/p99, dimension: `outcome ∈ {approved, denied, timed_out}`). Metrics are published by `ApprovalMetricsPublisherFn` — a dedicated Lambda consumer of `TaskEventsTable` streams that emits CloudWatch EMF on every approval milestone. `TaskEventsTable` remains the single source of truth; the publisher owns the metric schema so future dashboard iterations do not require agent redeploys. Dashboard widget layout: ClipRate + Breakdown side-by-side above DecisionLatency (full row), so operators can tell at a glance whether "timeout" is a policy problem, a sizing problem, a UX problem, or a notification problem. See §11.3.
 
 **IMPL-29** (Chunk 1 spike finding, 2026-05-07): The two Cedar engines expose matching policy IDs under asymmetrically-named fields: `cedarpy` uses `result.diagnostics.reasons` (plural list) while `cedar-wasm` uses `result.response.diagnostics.reason` (singular-named list). Both return the same data (a list of positional policy IDs). The shared policy-parsing library (Chunk 5, `cdk/src/handlers/shared/cedar-policy.ts`) and the agent engine (Chunk 2, `agent/src/policy.py`) must each normalize against their own engine's spelling; the parity fixtures under `contracts/cedar-parity/` are the authoritative test for whether the normalization stays correct across engine upgrades. Do not "fix" this asymmetry inside the engines — both names are stable upstream APIs and the normalization is cheap.
 
@@ -2551,7 +2602,7 @@ See §15.2. Net new files: ~15. Net modified files: ~15. Total LOC estimate: ~40
 - [ ] ANSI/control-char stripping in `tool_input_preview` (both layers)
 - [ ] `output_scanner.scan` runs in DenyTaskFn before persisting `reason`; truncated sanitized copy propagated as `permissionDecisionReason` (finding #2 guaranteed surface)
 - [ ] Recent-decision cache blocks 60s retries; session-scoped with documented restart caveat (finding #3)
-- [ ] Per-task `approvalGateCap` (default 50, blueprint-configurable, validated 1 ≤ N ≤ 500, persisted on TaskTable) + per-minute rate limit (20, per-container best-effort) + per-user notification cap (10/min) + `/v1/pending` rate limit (10 RPM/user) + recent-decision cache 50-entry LRU (decoupled from `approvalGateCap`)
+- [ ] Per-task `approvalGateCap` (default 50, blueprint-configurable, validated 1 ≤ N ≤ 500, persisted on TaskTable) + per-minute rate limit (20, per-container best-effort) + per-user notification cap (10/min) + `/v1/pending` rate limit (60 RPM/user) + recent-decision cache 50-entry LRU (decoupled from `approvalGateCap`)
 - [ ] `user_id-status-index` GSI on TaskApprovalsTable ships in v1 backing `GET /v1/pending` (finding #8)
 - [ ] Denial injection via Stop hook `between_turns_hooks` registered AFTER `_nudge_between_turns_hook` AFTER `_cancel_between_turns_hook` — preserves cancel-wins; denial injection is best-effort on cancelled tasks (finding #2); `permissionDecisionReason` carries guaranteed surface
 - [ ] Stranded-task reconciler transitions AWAITING_APPROVAL > 2×timeout_s to FAILED
@@ -2572,7 +2623,7 @@ See §15.2. Net new files: ~15. Net modified files: ~15. Total LOC estimate: ~40
 - [ ] **Sub-120s `@approval_timeout_s` emits WARN (IMPL-25)** at blueprint load; sub-30s still rejected. `bgagent lint-policies` (§17.14) surfaces the same WARN pre-submit.
 - [ ] **User-visible timeout milestones (IMPL-26)**: `approval_timeout_capped` (per-gate, on SSE stream), `approval_timeout_capped_at_submit` (on `POST /v1/tasks` response), `approval_ceiling_shrinking` (once per task at lifetime threshold). All carry `{requested_timeout_s, effective_timeout_s, reason}`.
 - [ ] **Runtime JWT ceiling (IMPL-27)**: no separate JWT expiry term required in v1 — container uses auto-refreshed IAM credentials (verified by grep of `agent/src/`). Ceiling stays `min(1h, maxLifetime_remaining - cleanup_margin)`. Review if container auth shape changes (see §13.13).
-- [ ] **Timeout-tuning metrics (IMPL-28)**: `ApprovalTimeoutClipRate` (dim: reason, with `unknown` surface-bucket), `ApprovalTimeoutBreakdown` (p50/p90/p99 on `TimedOutEffectiveTimeout`, dim: `rule_id` with allowlist + `other`/`none` collapse), `ApprovalDecisionLatency` (p50/p90/p99 on `ApprovalDecisionLatencyMs`, dim: outcome) wired into `TaskDashboard`. Native CloudWatch metrics in namespace `ABCA/Cedar-HITL`, published by `ApprovalMetricsPublisherFn` (consumer #2 of `TaskEventsTable` streams). Heartbeat + skip meta-metrics for observability-of-observability. See §11.3.
+- [ ] **Timeout-tuning metrics (IMPL-28)**: `ApprovalTimeoutClipRate` (dim: reason, with `unknown` surface-bucket), `ApprovalTimeoutBreakdown` (p50/p90/p99 on `TimedOutEffectiveTimeout`, dim: `rule_id` with allowlist + `other`/`none` collapse; also published without dimensions, which is what the widget reads), `ApprovalDecisionLatency` (p50/p90/p99 on `ApprovalDecisionLatencyMs`, dim: outcome) wired into `TaskDashboard`. Native CloudWatch metrics in namespace `ABCA/Cedar-HITL`, published by `ApprovalMetricsPublisherFn` (consumer #2 of `TaskEventsTable` streams). Heartbeat + skip meta-metrics for observability-of-observability. See §11.3.
 - [ ] **Off-hours trade-off documented (§14.8)**: overnight / unattended task failure modes called out explicitly; notification plane responsibility boundary stated; `--pre-approve all_session --yes` and tenant-side escalation hooks noted as the only workarounds.
 - [ ] **Notification delivery failure does NOT pause timer (§13.14)**: bypass-prevention rationale documented; `bgagent pending` GSI-backed path confirmed independent of notification plane.
 - [ ] Off-hours escalation noted in §17.18 as future-work primitive (not v1); `bgagent pending --output json` stability guarantee noted in §17.19.

@@ -54,6 +54,9 @@ export function infrastructurePolicy(): iam.PolicyDocument {
         ],
         resources: [
           'arn:aws:cloudformation:*:*:stack/backgroundagent-dev/*',
+          // Nested stacks (e.g. Agent Registry, #246) synth as child
+          // stacks named ``backgroundagent-dev-<Child><hash>``.
+          'arn:aws:cloudformation:*:*:stack/backgroundagent-dev-*',
           'arn:aws:cloudformation:*:*:stack/CDKToolkit/*',
         ],
       }),
@@ -66,6 +69,7 @@ export function infrastructurePolicy(): iam.PolicyDocument {
           'iam:DeleteRole',
           'iam:GetRole',
           'iam:UpdateRole',
+          'iam:UpdateAssumeRolePolicy',
           'iam:TagRole',
           'iam:UntagRole',
           'iam:ListRoleTags',
@@ -110,9 +114,26 @@ export function infrastructurePolicy(): iam.PolicyDocument {
               'bedrock.amazonaws.com',
               'bedrock-agentcore.amazonaws.com',
               'events.amazonaws.com',
+              'states.amazonaws.com',
               'vpc-flow-logs.amazonaws.com',
             ],
           },
+        },
+      }),
+
+      // Nested stacks (registry, registry API, ...) are created by CloudFormation
+      // acting AS this execution role, and CloudFormation hands the same role on to
+      // each child stack. Without this, change-set creation fails with
+      // "cfn-exec-role ... is not authorized to perform: iam:PassRole on resource:
+      // ...cfn-exec-role...". Scoped to the CDK execution role itself and to
+      // CloudFormation only, so it grants nothing the role does not already hold.
+      new iam.PolicyStatement({
+        sid: 'NestedStackPassRole',
+        effect: iam.Effect.ALLOW,
+        actions: ['iam:PassRole'],
+        resources: ['arn:aws:iam::*:role/cdk-*-cfn-exec-role-*'],
+        conditions: {
+          StringEquals: { 'iam:PassedToService': 'cloudformation.amazonaws.com' },
         },
       }),
 
@@ -189,6 +210,7 @@ export function infrastructurePolicy(): iam.PolicyDocument {
           'route53resolver:UpdateFirewallDomains',
           'route53resolver:AssociateFirewallRuleGroup',
           'route53resolver:DisassociateFirewallRuleGroup',
+          'route53resolver:UpdateFirewallRuleGroupAssociation',
           'route53resolver:GetFirewallRuleGroupAssociation',
           'route53resolver:ListFirewallRuleGroupAssociations',
           'route53resolver:UpdateFirewallConfig',

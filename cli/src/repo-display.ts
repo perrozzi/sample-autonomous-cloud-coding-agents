@@ -17,7 +17,14 @@
  *  SOFTWARE.
  */
 
+import {
+  describeComputeDeployment,
+  resolveRepositoryCompute,
+  type ComputeDeployment,
+  type ComputeDeploymentStatus,
+} from './compute-substrate';
 import type { GithubTokenSecretSource } from './github-token';
+import { geoPrefixOf } from './model-id';
 import { redactSecretArn } from './operator-context';
 import { RepoConfigRow } from './repo-lookup';
 
@@ -25,8 +32,11 @@ export type FieldSource = 'blueprint' | 'platform';
 
 /** Stack outputs + constants used to resolve platform defaults for display. */
 export interface PlatformStackContext {
+  readonly deployment: ComputeDeployment;
   readonly runtimeArn: string | null;
   readonly githubTokenSecretArn: string | null;
+  /** The stack's `BedrockGeoRegion` output; null on a stack that predates it. */
+  readonly bedrockGeoRegion: string | null;
 }
 
 /**
@@ -35,12 +45,36 @@ export interface PlatformStackContext {
  */
 export const PLATFORM_REPO_DEFAULTS = {
   compute_type: 'agentcore',
-  /** Documented stack default; runtime may use the cross-region inference profile ID. */
-  model_id: 'us.anthropic.claude-sonnet-4-6',
-  max_turns: 100,
+  /**
+   * The model a repo gets when it pins none — the cross-region inference profile
+   * the runtime actually invokes (see the agent's ``ANTHROPIC_MODEL`` fallback and
+   * the Bedrock grant list it must appear in).
+   *
+   * Keep these three in step. This is not only what ``repo show`` prints (in the
+   * deployment's own geography, see {@link platformDefaultModelId}):
+   * ``platform doctor`` derives the model it probes for ACCESS from this value, so
+   * if it names a different model than the runtime invokes, doctor can report a
+   * healthy stack while every task fails at turn 0 with AccessDenied.
+   */
+  model_id: 'global.anthropic.claude-opus-5-5',
+  max_turns: 200,
+  /** ``DEFAULT_MEMORY_TOKEN_BUDGET`` of ``cdk/src/handlers/shared/memory.ts``; a test holds the two equal. */
+  memory_token_budget: 2_000,
   poll_interval_ms: 30_000,
   approval_gate_cap: 50,
 } as const;
+
+/**
+ * The stack invokes the platform default through the inference profiles of its own geography,
+ * so the geography the stack exports replaces the one in the literal.
+ */
+function platformDefaultModelId(bedrockGeoRegion: string | null): string {
+  const literal = PLATFORM_REPO_DEFAULTS.model_id;
+  const deployedGeo = bedrockGeoRegion?.trim();
+  const literalGeo = geoPrefixOf(literal);
+  if (!deployedGeo || !literalGeo) return literal;
+  return `${deployedGeo}.${literal.slice(literalGeo.length + 1)}`;
+}
 
 /** How `repo show` resolved the effective GitHub token (subset of the resolver's sources). */
 export type GithubTokenSource = Exclude<GithubTokenSecretSource, 'explicit'>;
@@ -51,15 +85,19 @@ export interface RepoConfigDisplay {
   readonly status: RepoConfigRow['status'];
   readonly onboarded_at?: string;
   readonly updated_at?: string;
+  readonly compute_deployment: ComputeDeploymentStatus;
+  readonly compute_available: boolean;
+  readonly configuration_error?: string;
   /** Raw RepoTable values (absent when the Blueprint did not override). */
   readonly blueprint_overrides: Record<string, unknown>;
-  /** Values used at task time after merging with platform defaults. */
+  /** Resolved configuration; dispatch requires compute_available to be true. */
   readonly effective: {
     readonly compute_type: string;
     readonly runtime_arn?: string;
     readonly model_id: string;
     readonly max_turns: number;
     readonly max_budget_usd: string;
+    readonly memory_token_budget: number;
     readonly poll_interval_ms: number;
     readonly approval_gate_cap: number;
     readonly github_token_source: GithubTokenSource;
@@ -98,13 +136,14 @@ export function formatRepoConfigForDisplay(
   mark('model_id', config.model_id !== undefined);
   mark('max_turns', config.max_turns !== undefined);
   mark('max_budget_usd', config.max_budget_usd !== undefined);
+  mark('memory_token_budget', config.memory_token_budget !== undefined);
   mark('poll_interval_ms', config.poll_interval_ms !== undefined);
   mark('approval_gate_cap', config.approval_gate_cap !== undefined);
   fieldSources.github_token_secret_arn = usesBlueprintToken ? 'blueprint' : 'platform';
 
   const blueprintOverrides: Record<string, unknown> = {};
   for (const key of [
-    'compute_type', 'runtime_arn', 'model_id', 'max_turns', 'max_budget_usd',
+    'compute_type', 'runtime_arn', 'model_id', 'max_turns', 'max_budget_usd', 'memory_token_budget',
     'poll_interval_ms', 'approval_gate_cap', 'system_prompt_overrides',
     'egress_allowlist', 'cedar_policies', 'github_token_secret_arn',
   ] as const) {
@@ -119,20 +158,26 @@ export function formatRepoConfigForDisplay(
     }
   }
 
+  const compute = resolveRepositoryCompute(platform.deployment, config.compute_type);
   return {
     repo: config.repo,
     status: config.status,
     onboarded_at: config.onboarded_at,
     updated_at: config.updated_at,
+    compute_deployment: describeComputeDeployment(platform.deployment),
+    compute_available: compute.compute_available,
+    configuration_error: compute.configuration_error,
     blueprint_overrides: blueprintOverrides,
     effective: {
-      compute_type: config.compute_type ?? PLATFORM_REPO_DEFAULTS.compute_type,
-      runtime_arn: config.runtime_arn ?? platform.runtimeArn ?? undefined,
-      model_id: config.model_id ?? PLATFORM_REPO_DEFAULTS.model_id,
+      compute_type: compute.compute_type,
+      runtime_arn: compute.compute_available && compute.compute_type === 'agentcore'
+        ? config.runtime_arn ?? platform.runtimeArn ?? undefined : undefined,
+      model_id: config.model_id ?? platformDefaultModelId(platform.bedrockGeoRegion),
       max_turns: config.max_turns ?? PLATFORM_REPO_DEFAULTS.max_turns,
       max_budget_usd: config.max_budget_usd !== undefined
         ? String(config.max_budget_usd)
         : 'unlimited',
+      memory_token_budget: config.memory_token_budget ?? PLATFORM_REPO_DEFAULTS.memory_token_budget,
       poll_interval_ms: config.poll_interval_ms ?? PLATFORM_REPO_DEFAULTS.poll_interval_ms,
       approval_gate_cap: config.approval_gate_cap ?? PLATFORM_REPO_DEFAULTS.approval_gate_cap,
       github_token_source: usesBlueprintToken ? 'blueprint' : 'platform',
@@ -158,14 +203,22 @@ export function buildRepoShowLines(display: RepoConfigDisplay): RepoShowLine[] {
     { key: 'onboarded_at', text: display.onboarded_at ?? '-' },
     { key: 'updated_at', text: display.updated_at ?? '-' },
     {
+      key: 'deployed_compute_types',
+      text: display.compute_deployment.compute_types?.join(', ') ?? '(legacy additive deployment)',
+    },
+    {
       key: 'compute_type',
-      text: formatSourcedValue(display.effective.compute_type, display.field_sources.compute_type),
+      text: `${display.compute_available ? '' : 'UNAVAILABLE — '}${formatSourcedValue(display.effective.compute_type, display.field_sources.compute_type)}`,
     },
     {
       key: 'runtime_arn',
-      text: display.effective.runtime_arn
-        ? formatSourcedValue(display.effective.runtime_arn, display.field_sources.runtime_arn)
-        : '(platform default — RuntimeArn stack output not found)',
+      text: !display.compute_available
+        ? '(unavailable — repository compute configuration is incompatible)'
+        : display.effective.runtime_arn
+          ? formatSourcedValue(display.effective.runtime_arn, display.field_sources.runtime_arn)
+          : display.effective.compute_type === 'agentcore'
+            ? '(platform default — RuntimeArn stack output not found)'
+            : `(not applicable — ${display.effective.compute_type} uses platform compute)`,
     },
     {
       key: 'model_id',
@@ -182,6 +235,13 @@ export function buildRepoShowLines(display: RepoConfigDisplay): RepoShowLine[] {
         : '(platform default) unlimited',
     },
     {
+      key: 'memory_token_budget',
+      text: formatSourcedValue(
+        String(display.effective.memory_token_budget),
+        display.field_sources.memory_token_budget,
+      ),
+    },
+    {
       key: 'poll_interval_ms',
       text: formatSourcedValue(
         String(display.effective.poll_interval_ms),
@@ -196,6 +256,10 @@ export function buildRepoShowLines(display: RepoConfigDisplay): RepoShowLine[] {
       ),
     },
   ];
+
+  if (display.configuration_error) {
+    lines.push({ key: 'configuration_error', text: display.configuration_error });
+  }
 
   if (typeof display.blueprint_overrides.system_prompt_overrides === 'string') {
     lines.push({

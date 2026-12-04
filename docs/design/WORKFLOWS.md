@@ -1,33 +1,33 @@
 # Workflows (workflow-driven tasks)
 
-A **workflow** is a versioned, declarative document that describes how the agent should execute one *kind* of task: the ordered steps to run inside the container, the system prompt, the agent configuration (tools, MCP servers, skills, plugins, rules, Cedar policy), what context to hydrate, the post-execution gates, and what "done" means. Workflows replace the hardcoded `task_type` branches scattered across the Python agent runtime (`pipeline.py`, `post_hooks.py`, `repo.py`, `prompts/`) with a single **step runner** that interprets the workflow file.
+A **workflow** is a versioned, declarative document that describes how the agent should execute one *kind* of task: the ordered steps to run inside the container, the system prompt, the agent configuration (tools, MCP servers, skills, plugins, rules, Cedar policy), what context to hydrate, the post-execution gates, and what "done" means. Workflows replaced the hardcoded `task_type` branches that used to be scattered across the Python agent runtime (`pipeline.py`, `post_hooks.py`, `repo.py`, `prompts/`) with a single **step runner** that interprets the workflow file.
 
-The three shipped task types — `new_task`, `pr_iteration`, `pr_review` — become the first three first-party workflows, and **the `task_type` enum is removed**: this work replaces it, it does not coexist with it. New domains (research, document drafting, data analysis) are new workflow files, not new orchestrator branches. Crucially, a workflow can declare `requires_repo: false`, unlocking **repo-optional tasks**: knowledge work with no GitHub clone and no PR scaffolding.
+The three former task types — `new_task`, `pr_iteration`, `pr_review` — are now first-party workflows (`coding/new-task-v1`, `coding/pr-iteration-v1`, `coding/pr-review-v1`). The `task_type` enum is **removed**; `workflow_ref` is the only task-selection field on the API. New domains (research, document drafting, data analysis) are new workflow files, not new orchestrator branches. A workflow can declare `requires_repo: false`, enabling **repo-optional tasks**: knowledge work with no GitHub clone and no PR scaffolding.
 
-- **Use this doc for:** the workflow file schema, step-kind catalog, the agent-side step runner model, how a workflow reference flows from API to agent, and the plan for replacing the `task_type` enum with workflows (it is removed, not aliased).
+- **Use this doc for:** the workflow file schema, step-kind catalog, the agent-side step runner model, and how a `workflow_ref` flows from API to agent.
 - **Related docs:** [ARCHITECTURE.md](./ARCHITECTURE.md) for the deterministic-steps-wrapping-one-agentic-step model, [ORCHESTRATOR.md](./ORCHESTRATOR.md) for the durable lifecycle the workflow runs inside, [REPO_ONBOARDING.md](./REPO_ONBOARDING.md) for the per-repo **Blueprint** (a distinct concept — see [Naming](#naming-workflow-vs-blueprint)), [CEDAR_HITL_GATES.md](./CEDAR_HITL_GATES.md) for the policy engine a workflow's `agent_config` feeds, [SECURITY.md](./SECURITY.md) for tool tiers, and [API_CONTRACT.md](./API_CONTRACT.md) for the `workflow_ref` wire field.
 - **Decision record:** [ADR-014](../decisions/ADR-014-workflow-driven-tasks.md).
 - **Tracking issue:** [#248](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues/248). Pairs with the agent asset registry ([#246](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues/246)) and attribution ([#245](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues/245)). Scoped-down, current-architecture track of the broader AKW vision ([#99](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues/99)).
 
-## The problem
+## Background: what workflows replaced
 
-Today the platform supports exactly three task types, fixed at the type level (`TaskType = 'new_task' | 'pr_iteration' | 'pr_review'`) and enforced by an exhaustiveness assert in `validation.ts`. Behavior for each type is not centralized — it is spread across eight Python files in the agent runtime plus a Cedar policy, each branching on the literal string:
+Before #248, the platform supported exactly three task types, fixed at the type level (`TaskType = 'new_task' | 'pr_iteration' | 'pr_review'`) and enforced by an exhaustiveness assert in `validation.ts`. Behavior for each type was not centralized — it was spread across eight Python files in the agent runtime plus a Cedar policy, each branching on the literal string:
 
-| Where | What branches on `task_type` |
+| Where | What used to branch on `task_type` |
 |---|---|
 | `agent/src/models.py` | `TaskType` enum + `is_pr_task` / `is_read_only` properties |
 | `agent/src/config.py` | `PR_TASK_TYPES` frozenset; required-input rules (PR ⇒ `pr_number`; else `issue`/`description`) |
 | `agent/src/server.py` | duplicate required-input validation on the `/invocations` payload |
 | `agent/src/prompts/__init__.py` | `_PROMPTS` lookup table → workflow-fragment injection |
-| `agent/src/runner.py` | `PolicyEngine(task_type=...)` — task_type becomes the Cedar principal |
+| `agent/src/runner.py` | `PolicyEngine(task_type=...)` — task_type became the Cedar principal |
 | `agent/src/repo.py` | branch selection: resume existing branch (PR tasks) vs create new |
 | `agent/src/post_hooks.py` | PR finalization: create / push+resolve / resolve-only |
 | `agent/src/pipeline.py` | skip safety-net commit and treat build as informational for `pr_review` |
 | `agent/policies/hard_deny.cedar` | read-only enforced by literal `Agent::TaskAgent::"pr_review"` |
 
-Adding a fourth task type means touching all of these. Adding a *non-coding* task type is currently impossible: every task unconditionally clones a repo (`setup_repo` runs for all three types), and the create-task API hard-requires an onboarded `repo` (`422 REPO_NOT_ONBOARDED`). "Requires a repo" is an implicit, universal assumption, not a declared property.
+Adding a fourth task type meant touching all of these. Adding a *non-coding* task type was impossible: every task unconditionally cloned a repo, and the create-task API hard-required an onboarded `repo` (`422 REPO_NOT_ONBOARDED`). "Requires a repo" was an implicit, universal assumption, not a declared property.
 
-The goal of this design is to **invert** that: make per-task-type behavior *data* (a workflow file) interpreted by one generic runner, so new task types — coding or not — are authored, not coded.
+Workflows **invert** that model: per-task-type behavior is *data* (a workflow file) interpreted by one generic runner, so new task types — coding or not — are authored, not coded.
 
 ## Naming: Workflow vs Blueprint
 
@@ -100,7 +100,8 @@ A workflow file has the following top-level fields. (Full machine-readable schem
 | `repo_config` | object | – | How this workflow relates to a **source-control repository**: `{ provider (default github), discover (default true), ignore: [claude_md\|rules\|subagents\|settings\|mcp] }`. `provider` is a VCS abstraction (see [VCS provider abstraction](#vcs-provider-abstraction)); `discover`/`ignore` gate config discovered from the cloned repo (`CLAUDE.md`, `.claude/`, `.mcp.json`). Must be `discover:false` (and `provider` is N/A) when `requires_repo:false`. |
 | `steps` | Step[] | ✓ | Ordered pipeline phases (see [Step kinds](#step-kinds)). |
 | `required_inputs` | object | – | Validation contract, e.g. `{ one_of: [issue_number, task_description] }` or `{ all_of: [pr_number] }`. Replaces the scattered required-input checks. |
-| `terminal_outcomes` | object | ✓ | What "done" *produces* — `pr_url` \| `review_posted` \| `artifact` \| `comment`. Records the expected artifact; it does **not** override success inference (see [Success inference](#success-inference-and-terminal-outcomes)). |
+| `terminal_outcomes` | object | ✓ | What "done" *produces* — `pr_url` \| `review_posted` \| `artifact` \| `comment`. Records the expected artifact; it does **not** override success inference (see [Success inference](#success-inference-terminal-outcomes-and-convergence)). |
+| `convergence` | object | – | How a harness decides the task is done: `{ mode, required_sensors?, terminal_outcomes, early_exit? }`. Optional for backward compatibility; validated at workflow load. In v1 this is declarative metadata and does not change runtime finalization. |
 | `limits` | object | – | `{ max_turns, max_budget_usd }` defaults (per-task / per-repo still override, per [override precedence](./REPO_ONBOARDING.md#override-precedence)). |
 | `promotion_gate` | object | – | The check contract a version must pass to reach `production` (see [Promotion is earned, not set](#promotion-is-earned-not-set)). `{ requires: [<check ids>] }` — pre-#236 a concrete test target (`tests:agent/new_task`); post-#236 an eval id (`eval:web-research-quality`). Optional until #236; absent ⇒ test-tier fallback. |
 | `status` | enum | ✓ | `draft` \| `validated` \| `production` \| `deprecated`. Only `production` resolves for normal tasks. |
@@ -125,6 +126,21 @@ Steps are the unit the runner interprets. Each has a `kind`, an optional `name`,
 Each step declares `on_failure: fail | continue | skip_remaining` (default `fail`) so the runner's error behavior is explicit and matches today's fail-closed default.
 
 **The `gate` field (`verify_build` / `verify_lint`).** A verify step declares how its result affects the task verdict: `strict` (any failure gates), `regression_only` (gates only when the check was passing before the agent ran and fails after — the default when unset, matching the legacy pipeline behavior), or `informational` (never gates). A `read_only` workflow never gates regardless of `gate`. The semantics live in exactly one place — `gate_status` in `agent/src/workflow/runner.py` — used by both lanes (#301): the repo-less lane through the runner's `verify_*` step handlers, and the coding lane through the inline post-hook resolution (`pipeline._apply_post_hook_gates`), which consults each declared step's `gate` and `on_failure` (`continue`/`skip_remaining` steps are advisory for the verdict, matching the runner). On the coding lane an *undeclared* `verify_lint` never gates (the legacy behavior — lint is advisory unless a workflow opts in by declaring the step), and the inline ordering is preserved: `ensure_pr` still runs after a gating verify failure so the agent's work surfaces as a reviewable PR even when the task is marked failed. Routing the coding post-hooks bodily through the runner's step handlers (which would stop *before* `ensure_pr` on a gating failure) is the broader runner unification deferred out of #301's scope.
+
+### Convergence contract
+
+`convergence` makes the workflow's stopping contract explicit for conformance tests and future harnesses. The loader validates the block before the step runner receives the workflow:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `mode` | ✓ | `test_gated` \| `artifact_delivered` \| `human_approved` \| `review_submitted`. Non-test modes require their matching terminal outcome. |
+| `required_sensors` | For `test_gated` | Verification results a conforming harness would evaluate using their step's existing `gate` semantics. Current sensors are `verify_build` and `verify_lint`; each must have a matching step, enforced at load. |
+| `terminal_outcomes` | ✓ | Observable convergence signals: `pr_opened` \| `review_published` \| `artifact_delivered` \| `human_approved`. At least one is required. |
+| `early_exit.allow_on_policy_deny` | – | Declares that a policy denial may terminate without the normal terminal outcome. Defaults to `false`. |
+
+This field is distinct from the required top-level `terminal_outcomes` object. The top-level object identifies the result artifact consumed by existing finalization (`pr_url`, `review_posted`, `artifact`, or `comment`). `convergence.terminal_outcomes` names the external signal a harness should observe before considering the workflow complete. For example, a coding workflow can produce a `pr_url` and declare `pr_opened` as its convergence signal.
+
+The v1 implementation is intentionally descriptive: it parses and exposes the contract but does not branch on it in `runner.py`, emit a new event, or replace `_resolve_overall_task_status`. Existing workflows without the optional block retain their current behavior.
 
 ### Example: shipped coding workflow (`new_task`)
 
@@ -156,6 +172,10 @@ steps:
   - { kind: verify_build,   name: build, gate: regression_only }
   - { kind: ensure_pr,      name: open_pr, strategy: create }
 terminal_outcomes: { primary: pr_url }
+convergence:
+  mode: test_gated
+  required_sensors: [verify_build]
+  terminal_outcomes: [pr_opened]
 limits: { max_turns: 100 }
 promotion_gate: { requires: [tests:agent/new_task] }   # concrete test target; becomes eval:new_task once #236 lands
 status: production
@@ -190,6 +210,9 @@ steps:
   - { kind: run_agent,        name: research }
   - { kind: deliver_artifact, name: deliver, target: s3_and_comment }
 terminal_outcomes: { primary: artifact }
+convergence:
+  mode: artifact_delivered
+  terminal_outcomes: [artifact_delivered]
 limits: { max_turns: 25, max_budget_usd: 5 }
 promotion_gate: { requires: [eval:web-research-quality] }   # min-sources / citation-quality eval
 status: production
@@ -224,26 +247,26 @@ def run_workflow(workflow: Workflow, config: TaskConfig, hc: HydratedContext) ->
 
 The step runner runs inside the compute substrate, which is **not** a throwaway container: AgentCore provides persistent session storage — a per-session filesystem at `/mnt/workspace` that survives stop/resume cycles (14-day TTL, see [COMPUTE.md](./COMPUTE.md)) — and the Claude Agent SDK supports resuming a prior session by its session UUID (the runner already captures that UUID from the first `ResultMessage`). So the durability model the runner should target is **resume from where the workflow stopped**, not replay from the beginning. The runner is designed resume-aware from the start so the structured "steps" become the natural checkpoint boundaries:
 
-- **Step completion is checkpointed; resume skips completed steps.** The runner records each step's outcome to a small `workflow_state.json` on the persistent mount (`/mnt/workspace`) as it goes. On resume (orchestrator re-invokes the same session, or — per the roadmap — a replacement worker rehydrates from the [S3-backed SDK session store](#relationship-to-the-resume-roadmap)), the runner reads that checkpoint, **skips already-completed deterministic steps** (`clone_repo` need not re-clone a populated `/workspace`; a completed `verify_build` is not re-run), and **resumes the agent loop** via the persisted SDK session UUID rather than restarting it from turn 0. This is the same property the orchestrator already relies on for session start being idempotent (pre-generated, reused session id).
+- **Step completion is checkpointed; resume skips completed steps.** The runner records each step's outcome to a small `workflow_state.json` on the persistent mount (`/mnt/workspace`) as it goes. On resume (orchestrator re-invokes the same session, or — when shipped — a replacement worker rehydrates from the [S3-backed SDK session store](#relationship-to-portable-resume)), the runner reads that checkpoint, **skips already-completed deterministic steps** (`clone_repo` need not re-clone a populated `/workspace`; a completed `verify_build` is not re-run), and **resumes the agent loop** via the persisted SDK session UUID rather than restarting it from turn 0. This is the same property the orchestrator already relies on for session start being idempotent (pre-generated, reused session id).
 - **Side-effecting steps remain idempotent.** Independent of resume, `clone_repo`, `ensure_pr`, `post_review`, and `deliver_artifact` must tolerate a partial prior run (a resume can re-enter the step that was in flight when the worker died). Each documents its idempotency key — PR branch, review id, artifact S3 key = `task_id` — so re-entry reconciles rather than duplicates (today's `ensure_pr` already does this: it checks `gh pr view` before creating).
 - **`on_failure: continue` is forbidden after side effects** (validation rule 10). A failed `ensure_pr` (commits pushed, PR-create failed) must not reach a *succeeded* terminal — committed work with no PR and no compensation. `continue` is permitted only for non-side-effecting, advisory steps (e.g. an informational `verify_lint`). `skip_remaining` ends the workflow cleanly and runs terminal-outcome resolution against whatever completed; `fail` (default) is terminal `FAILED`.
 - **Granularity boundary.** Resume is *workflow-step granular on the agent side*, not a new orchestrator-side durable checkpoint per step — the orchestrator still treats the whole session as one `await-agent-completion` step, so platform invariants stay agent-external ([ADR-014](../decisions/ADR-014-workflow-driven-tasks.md)). What changes versus today is that the agent-side runner makes its *own* progress recoverable across a stop/resume, which today's monolithic `run_task` does not.
 
-#### Relationship to the resume roadmap
+#### Relationship to portable resume
 
-This depends on two capabilities, one shipped-in-preview and one on the roadmap — the design assumes the first and is forward-compatible with the second:
+This depends on two capabilities, one shipped-in-preview and one planned — the design assumes the first and is forward-compatible with the second:
 
 | Capability | Status | What the runner uses it for |
 |---|---|---|
 | Persistent session storage (`/mnt/workspace`, survives stop/resume) | Shipped (preview) — COMPUTE.md | Holds `workflow_state.json` checkpoint + the populated workspace so a resumed session skips completed work. |
 | Claude Agent SDK session resume (by session UUID) | SDK feature; UUID already captured by the runner | Resume the agent loop mid-task instead of from turn 0. |
-| S3-backed SDK session store (`task_id` ↔ session UUID, portable transcript) | **Roadmap** — ROADMAP.md "S3-backed SDK session store" | Resume on a *different* worker (e.g. after node loss), not just the same session. The workflow checkpoint should live alongside the session transcript so the two resume together. |
+| S3-backed SDK session store (`task_id` ↔ session UUID, portable transcript) | **Planned** — [GitHub issues](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues) | Resume on a *different* worker (e.g. after node loss), not just the same session. The workflow checkpoint should live alongside the session transcript so the two resume together. |
 
 Until the S3 session store lands, resume is bounded to what persistent session storage + same-session re-invoke provide; a total worker loss still re-runs from step 0 (mitigated by step idempotency above). When it lands, the workflow checkpoint rides with the session transcript and resume becomes worker-portable. Per-step *compensation/rollback* of completed side effects is a non-goal for this issue — called out so it is a recorded decision, not an oversight.
 
 ### Agent configuration: the three planes
 
-A Claude Agent SDK session here is shaped by more than tools — it loads **skills, plugins, subagents, rules/prompt-fragments, MCP servers, settings, and Cedar policy**. Today these arrive from two places: the agent's own code (`runner.py` hardcodes `allowed_tools`; `setting_sources=["project"]`) and the **cloned repo** (`prompt_builder.discover_project_config` reads `CLAUDE.md`, `.claude/rules/*.md`, `.claude/agents/*.md`, `.claude/settings.json`, `.mcp.json`). A workflow adds a third plane. The model is three layers, lowest-to-highest precedence — deliberately parallel to the existing platform/repo/task [override precedence](./REPO_ONBOARDING.md#override-precedence):
+A Claude Agent SDK session here is shaped by more than tools — it loads **skills, plugins, subagents, rules/prompt-fragments, MCP servers, settings, and Cedar policy**. Today these arrive from two places: the agent's own code (`runner.py` resolves `allowed_tools`, `disallowed_tools`, and `setting_sources`) and the **cloned repo** (`prompt_builder.discover_project_config` reads `CLAUDE.md`, `.claude/rules/*.md`, `.claude/agents/*.md`, `.claude/settings.json`, `.mcp.json`). A workflow adds a third plane. The model is three layers, lowest-to-highest precedence — deliberately parallel to the existing platform/repo/task [override precedence](./REPO_ONBOARDING.md#override-precedence):
 
 | Plane | Source | What it carries | Precedence |
 |---|---|---|---|
@@ -255,6 +278,8 @@ The mechanisms in `agent_config` map 1:1 onto the **#246 registry asset kinds** 
 
 - **What ships in #248 vs Phase 4.** `tier`/`allowed_tools`/`cedar_policy_modules` and *builtin* `mcp_servers` (e.g. the existing Linear server) are interpreted by the runner in Phases 1–3. `skills`, `plugins`, `subagents`, `prompt_fragments`, and `registry://` refs are **declared in the schema now but ignored by the runner until the registry (#246) can resolve them** — they are forward-declarations, not Phase-1 behavior. The schema marks each accordingly.
 - **A workflow can gate repo-discovered config.** `repo_config.discover` (default `true`) loads the repo's `.claude/`/`.mcp.json` and layers `agent_config` underneath it; `repo_config.ignore: [settings, mcp, ...]` opts out of specific sources (e.g. a locked-down workflow that refuses repo `.mcp.json`, or a knowledge workflow with `discover:false` because there's no repo). This is why repo-less workflows must set `discover:false` (validation rule).
+
+**Hard tool block (`disallowed_tools`) — not the same lever as `allowed_tools`.** Per the Agent SDK, `allowed_tools` is an **auto-approve** list; it does *not* restrict the reachable surface — a tool omitted from it falls through to `permission_mode`, and the agent runs under `bypassPermissions`, so omitted tools are simply allowed. The actual surface lock is `disallowed_tools` (removes the tool from the model's context even under bypass). `runner.py` hard-blocks the **off-session/defer vectors** — `Workflow`, `Task`, `Agent` — for every task, because a one-shot headless agent has no supervisor to await detached work: the `Workflow` tool launches a background orchestration, returns a task id, and the agent's turn ends, so the runner would finalize on the first `ResultMessage` with a placeholder while the real work runs on, detached (observed on a repo-less research task). Additionally, a **repo-less task loads no on-disk settings** (`setting_sources=[]`) — there is no cloned repo to discover config from, and this keeps a stray on-disk skill (e.g. one that spawns a `Workflow`) out of reach. Defense-in-depth: the workflow prompt also instructs the agent to finish in-session rather than defer.
 - **`subagents` does not lift the single-`run_agent` invariant.** They are SDK-internal delegations within the one agent loop, not additional top-level agent steps; multi-agent workflows remain out of scope (#99).
 
 #### Model selection
@@ -405,7 +430,7 @@ Enforced at author time (CDK synth / CI lint over `agent/workflows/**`) and at r
 1. `id` matches `^[a-z][a-z0-9-]*/[a-z][a-z0-9-]*-v\d+$`; `version` is valid semver; the two are consistent (`-vN` ↔ major `N`).
 2. Exactly one `run_agent` step (current single-agentic-step invariant).
 3. `requires_repo:false` ⇒ no `clone_repo`, `ensure_pr`, `post_review`, `verify_build`, or `verify_lint` steps; `hydration.sources` excludes `issue`/`pull_request`.
-4. `read_only:true` ⇒ `agent_config.allowed_tools` excludes `Write`/`Edit`; no `ensure_pr` with `strategy: create|push_resolve`.
+4. `read_only:true` ⇒ `agent_config.allowed_tools` excludes `Write`/`Edit`; no `ensure_pr` with `strategy: create|push_resolve` (a step that names no strategy counts as `create`, which is what it runs as).
 5. **Policy floor:** `read_only:false` ⇒ `agent_config.cedar_policy_modules` includes `builtin/soft_deny` (and always-on `builtin/hard_deny`). Dropping the soft-deny floor requires an admin-approved exception, not a field edit (see [Replacing the Cedar principal](#replacing-the-cedar-principal)).
 6. **Tier ceiling:** the declared reach of `agent_config` (tools, `mcp_servers`, `plugins`, `skills`) may not exceed its `tier` (`standard` < `elevated`; `read-only` excludes mutating tools).
 7. **Repo-config gating:** `requires_repo:false` ⇒ `repo_config.discover` is `false` and `repo_config.provider` is absent (no repo to clone or discover from).
@@ -449,20 +474,21 @@ The gate verifies the workflow does the *right* thing — not that it reproduces
 
 Where a migration deliberately changes behavior, the gate's expected output is updated alongside the change as a recorded decision. New non-coding workflows declare their own check (e.g. `web-research` → a minimum-sources / citation-quality eval once #236 exists).
 
-## Success inference and terminal outcomes
+## Success inference, terminal outcomes, and convergence
 
-`terminal_outcomes` declares what a workflow is *expected to produce*; it does not replace the agent's deliberately-defensive success model. Today `_resolve_overall_task_status` (`pipeline.py`) keys success off the agent SDK result status plus the build gate, and explicitly refuses to infer success from PR/build presence when the SDK never emitted a `ResultMessage` (so a crashed agent that happens to have left a branch is not reported `COMPLETED`). That refusal stays. `terminal_outcomes` layers on top as the *artifact* check, not a replacement:
+Top-level `terminal_outcomes` declares what a workflow is *expected to produce*. `convergence` separately declares which sensor and external signals define completion for conformance tooling. Neither replaces the agent's deliberately-defensive success model in v1. Today `_resolve_overall_task_status` (`pipeline.py`) keys success off the agent SDK result status plus the build gate, and explicitly refuses to infer success from PR/build presence when the SDK never emitted a `ResultMessage` (so a crashed agent that happens to have left a branch is not reported `COMPLETED`). That refusal stays. `terminal_outcomes` layers on top as the *artifact* check, not a replacement:
 
 - **`pr_url` / `review_posted`** — agent status is authoritative; the terminal outcome is the artifact the orchestrator's existing finalization decision matrix (ORCHESTRATOR.md) already inspects (PR exists? commits?). No change to that matrix.
 - **`artifact` (repo-less)** — there is no PR/branch to fall back on, so success = agent status `success`/`end_turn` **and** the `deliver_artifact` step recorded a delivered artifact (S3 key present). If the agent reports success but no artifact was delivered, the task is `FAILED` (nothing produced) — the repo-less analog of "success, no commits, no PR ⇒ FAILED."
 - **`comment`** — success = agent status success **and** the comment post succeeded.
 
-The point: `terminal_outcomes` makes "what counts as done" declarative *per workflow* without weakening the existing guard against false-positive completion.
+The point: `convergence` now documents "what counts as done" per workflow without weakening or silently changing the existing guard against false-positive completion. A later runtime adoption can consume the same declaration explicitly rather than infer policy from workflow IDs.
 
 ## Observability & metadata
 
 - `resolved_workflow: { id, version }` is persisted on the `TaskRecord` and returned in `TaskDetail` — for audit, eval correlation (alongside `prompt_version`), and cost segmentation by `domain`.
-- The step runner emits a `step:<name>:start` / `step:<name>:complete` milestone per step boundary via the existing `progress_writer` (free-form milestone strings — no schema change to `TaskEventsTable`).
+- The step runner emits a milestone at both boundaries of every step it runs, via the existing `progress_writer` (free-form milestone strings — no schema change to `TaskEventsTable`): `step:<name>:start`, then `step:<name>:succeeded`, `:failed` or `:skipped`, where `<name>` is the step's `name`, else its `kind`. On the repo-bound path the runner runs the agent step only, so the pipeline emits the milestones of the build and pull-request steps itself, under the names the workflow gives those steps (none for a step the workflow does not declare): the start and the result of the build (no result when the build command could not run), and the start of the pull-request step (`pr_created` follows once a pull request exists).
+- A commit made while a step runs names the workflow and the step in two trailers, `Workflow-Id` (the workflow `id`) and `Workflow-Step` (the `<name>` of the milestones): the runner exports `WORKFLOW_ID` and `WORKFLOW_STEP` when it starts a step, and the commit hook writes them next to `Task-Id` and `Prompt-Version` (see [OBSERVABILITY.md](./OBSERVABILITY.md#code-attribution)). On the repo-bound path the runner runs the agent step only, so that is the step the commits of a task name, the pipeline's safety-net commit included: it follows the agent step and saves that step's work.
 - On failure, the failing step `name`/`kind` is recorded in the structured error, so terminal `FAILED` states are attributable to a step.
 - **Pulling a bad workflow version:** because resolution pins `{id, version}` at submit time and `production` is single-winner per id lineage, a regressed version is withdrawn by promoting a fixed version (auto-deprecating the bad one) or by marking it `deprecated`; in-flight tasks keep their pinned version, new tasks get the replacement. No data migration (mirrors the `error_classification` derived-field pattern).
 
@@ -476,7 +502,7 @@ Adapted from the issue's phases (the issue framed Phase 1 as a `task_type` *alia
 | 1 | Step runner + `default/agent-v1` + migrate `new_task` to a workflow file; introduce `workflow_ref` and **remove the `task_type` enum** end-to-end (API/CLI/agent); the single workflow validator + `contracts/workflow-validation/` golden corpus | `agent/src/workflow/`, `agent/workflows/coding/new-task-v1.yaml`, `cdk/src/handlers/`, `cli/src/`, `contracts/workflow-validation/` |
 | 2b | Migrate `pr_iteration`, `pr_review` onto workflows behind a `read_only ⇒ "pr_review"` principal bridge (read-only stays enforced by the existing literal rules throughout) | `agent/workflows/coding/*`, `agent/tests/` |
 | 2a | **Cedar property-keyed read-only migration** — literal `"pr_review"` hard-deny → `context.read_only == true` rules (`read_only_forbid_write/edit`), threaded via `context.read_only`; removes the 2b bridge; adds `read-only-*` `contracts/cedar-parity/` fixtures verified on *both* engines. (Originally planned as an isolated PR ahead of 2b; reordered after 2b shipped first behind the bridge — see [ADR-014](../decisions/ADR-014-workflow-driven-tasks.md) addendum.) | `agent/policies/`, `cdk/src/handlers/shared/builtin-policies.ts`, `contracts/cedar-parity/`, `agent/src/policy.py`, `agent/src/workflow/loader.py` |
-| 3 | Repo-optional `web_research` workflow (the repo-optional refactor — see [the requires_repo note](#domain--requiresrepo)) | `cdk/src/handlers/`, `agent/workflows/knowledge/` |
+| 3 | Repo-optional `web_research` workflow (the repo-optional refactor — see [the requires_repo note](#domain--requires_repo)) | `cdk/src/handlers/`, `agent/workflows/knowledge/` |
 | 4 | Registry-native workflows (#246); Blueprint workflow allow-list + `default_workflow`; inline/repo-local for dev | depends on #246 |
 
 ## Out of scope

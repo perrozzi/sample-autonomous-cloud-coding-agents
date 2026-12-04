@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve ABCA. Please check [open](https://github.com/krokoko/bgagent/issues) and [recently closed](https://github.com/krokoko/bgagent/issues?q=is%3Aissue+is%3Aclosed) issues first.
+        Thanks for helping improve ABCA. Please check [open](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues) and [recently closed](https://github.com/aws-samples/sample-autonomous-cloud-coding-agents/issues?q=is%3Aissue+is%3Aclosed) issues first.
   - type: dropdown
     id: component
     attributes:
@@ -63,7 +63,7 @@ body:
     id: node-version
     attributes:
       label: Node version
-      description: For CDK/CLI (e.g. 20.x, 22.x). Run `node -v` if unsure.
+      description: For CDK/CLI (e.g. 22.x, 24.x). Run `node -v` if unsure.
     validations:
       required: false
   - type: input

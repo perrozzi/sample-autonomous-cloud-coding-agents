@@ -19,13 +19,16 @@
 
 import { getAuthToken } from './auth';
 import { loadConfig } from './config';
-import { debug, isVerbose, redactSensitive } from './debug';
+import { debug, isVerbose, redactedJson } from './debug';
 import { ApiError, CliError } from './errors';
 import {
+  ApiKeyDetail,
   ApprovalRequest,
   ApprovalResponse,
   ApprovalScope,
   CancelTaskResponse,
+  CreateApiKeyRequest,
+  CreateApiKeyResponse,
   CreateTaskRequest,
   CreateTaskResponse,
   CreateWebhookRequest,
@@ -37,10 +40,20 @@ import {
   GetPoliciesResponse,
   JiraLinkResponse,
   LinearLinkResponse,
+  LinearRemoveWorkspaceResponse,
   NudgeRequest,
   NudgeResponse,
+  RegistryListEntry,
+  RegistryPublishRequest,
+  RegistryRecordResponse,
+  RegistryResolveResponse,
+  RegistryShowResponse,
   SlackLinkResponse,
   PaginatedResponse,
+  PersonalBudgetStatus,
+  ReplayBundle,
+  Scoreboard,
+  ScoreboardRange,
   SuccessResponse,
   TaskDetail,
   TaskEvent,
@@ -49,9 +62,31 @@ import {
   WebhookDetail,
 } from './types';
 
+/** How many of the newest events ``getStatusSnapshot`` reads for ``bgagent status``. */
+const STATUS_SNAPSHOT_EVENT_LIMIT = 20;
+
+/** Options for constructing an {@link ApiClient}. */
+export interface ApiClientOptions {
+  /**
+   * Platform API key to authenticate with instead of a Cognito session.
+   * When set (or when `BGAGENT_API_KEY` is in the environment), requests carry
+   * the `X-API-Key` header and no `bgagent login` is required. Only the
+   * endpoints the key is scoped for will succeed (Phase 1: `webhooks:manage`).
+   */
+  readonly apiKey?: string;
+}
+
 /** HTTP client for the Background Agent REST API. */
 export class ApiClient {
   private baseUrl: string | undefined;
+
+  private registryBaseUrl: string | undefined;
+
+  private readonly apiKey: string | undefined;
+
+  constructor(options: ApiClientOptions = {}) {
+    this.apiKey = options.apiKey ?? process.env.BGAGENT_API_KEY ?? undefined;
+  }
 
   private getBaseUrl(): string {
     if (!this.baseUrl) {
@@ -62,27 +97,49 @@ export class ApiClient {
     return this.baseUrl;
   }
 
+  /** Base URL for the agent asset registry API (#246). It is a SEPARATE API
+   *  Gateway from the main one (RegistryApiUrl stack output), so it has its own
+   *  config field. Throws a clear error if the config predates the registry. */
+  private getRegistryBaseUrl(): string {
+    if (!this.registryBaseUrl) {
+      const config = loadConfig();
+      if (!config.registry_api_url) {
+        throw new Error(
+          'registry_api_url is not set in your bgagent config. If the stack deploys the Agent Registry, '
+          + 'run `bgagent configure --stack-name <stack>` (or add registry_api_url from its RegistryApiUrl output); '
+          + 'otherwise run `bgagent setup` and enable AWS Agent Registry (feature \'agentRegistry\').',
+        );
+      }
+      this.registryBaseUrl = config.registry_api_url.replace(/\/+$/, '');
+    }
+    return this.registryBaseUrl;
+  }
+
   private async request<T>(
     method: string,
     path: string,
     body?: unknown,
     headers?: Record<string, string>,
     signal?: AbortSignal,
+    baseUrl?: string,
   ): Promise<T> {
-    const token = await getAuthToken();
-    const url = `${this.getBaseUrl()}${path}`;
+    // API-key mode skips Cognito entirely: no cached token, no refresh.
+    const authHeaders: Record<string, string> = this.apiKey
+      ? { 'X-API-Key': this.apiKey }
+      : { Authorization: await getAuthToken() };
+    const url = `${baseUrl ?? this.getBaseUrl()}${path}`;
 
     debug(`${method} ${url}`);
-    // Redaction + stringification are gated on isVerbose() so the deep copy
-    // doesn't run on every request when verbose is off (watch polls hot).
+    // Redaction + stringification are gated on isVerbose() so they don't
+    // run on every request when verbose is off (watch polls hot).
     if (body && isVerbose()) {
-      debug(`Request body: ${JSON.stringify(redactSensitive(body))}`);
+      debug(`Request body: ${redactedJson(body)}`);
     }
 
     const res = await fetch(url, {
       method,
       headers: {
-        'Authorization': token,
+        ...authHeaders,
         'Content-Type': 'application/json',
         ...headers,
       },
@@ -103,7 +160,7 @@ export class ApiClient {
     if (jsonParseOk && isVerbose()) {
       // Redact secret-bearing fields (e.g. the one-time webhook `secret`) —
       // verbose output ends up in scrollback / CI logs.
-      debug(`Response body: ${JSON.stringify(redactSensitive(json))}`);
+      debug(`Response body: ${redactedJson(json)}`);
     }
 
     if (!res.ok) {
@@ -174,6 +231,28 @@ export class ApiClient {
     const qs = params.toString();
     const path = `/tasks${qs ? `?${qs}` : ''}`;
     return this.request<PaginatedResponse<TaskSummary>>('GET', path);
+  }
+
+  /** GET /tasks?view=budget — read the authenticated caller's personal budget. */
+  async getPersonalBudget(): Promise<PersonalBudgetStatus> {
+    const res = await this.request<SuccessResponse<PersonalBudgetStatus>>(
+      'GET',
+      '/tasks?view=budget',
+    );
+    return res.data;
+  }
+
+  /**
+   * GET /tasks?view=scoreboard — the authenticated caller's factory scoreboard: their finished
+   * tasks of the range and of the period before it, or those of one repository when `repo` is given.
+   */
+  async getScoreboard(opts: { range: ScoreboardRange; repo?: string }): Promise<Scoreboard> {
+    const params = new URLSearchParams({ view: 'scoreboard', range: opts.range });
+    // An empty `repo` is sent too, for the API to refuse: left out, the answer would count every
+    // repository where one was asked for (`--repo "$REPO"` with the variable unset).
+    if (opts.repo !== undefined) params.set('repo', opts.repo);
+    const res = await this.request<SuccessResponse<Scoreboard>>('GET', `/tasks?${params.toString()}`);
+    return res.data;
   }
 
   /** GET /tasks/{task_id} — get task detail. */
@@ -323,20 +402,16 @@ export class ApiClient {
    *
    * Runs the ``GET /tasks/{id}`` and ``GET /tasks/{id}/events?desc=1&limit=N``
    * calls in parallel so the snapshot is a single round-trip in wall-clock
-   * terms. The event page is intentionally small (default 20) — the
+   * terms. The event page is intentionally small — the
    * formatter only needs the latest tool call, turn, milestone, and cost
    * update, which are always recent in a well-behaved event stream.
    *
    * @param taskId - the task to summarize.
-   * @param recentEventLimit - how many recent events to pull (default 20).
    */
-  async getStatusSnapshot(
-    taskId: string,
-    recentEventLimit = 20,
-  ): Promise<{ task: TaskDetail; recentEvents: TaskEvent[] }> {
+  async getStatusSnapshot(taskId: string): Promise<{ task: TaskDetail; recentEvents: TaskEvent[] }> {
     const [task, eventsPage] = await Promise.all([
       this.getTask(taskId),
-      this.getTaskEvents(taskId, { limit: recentEventLimit, desc: true }),
+      this.getTaskEvents(taskId, { limit: STATUS_SNAPSHOT_EVENT_LIMIT, desc: true }),
     ]);
     return { task, recentEvents: eventsPage.data };
   }
@@ -352,24 +427,23 @@ export class ApiClient {
    * @param taskId - the task whose events to fetch.
    * @param afterEventId - the ULID cursor; events strictly greater than
    *   this id are returned.
-   * @param pageSize - page size passed to the server (default 100, max 100).
    * @returns all events after the cursor, in chronological order.
    */
   async catchUpEvents(
     taskId: string,
     afterEventId: string,
-    pageSize = 100,
     opts?: { signal?: AbortSignal },
   ): Promise<TaskEvent[]> {
     const collected: TaskEvent[] = [];
     const signal = opts?.signal;
     // First page uses ``after``; subsequent pages use the opaque ``next_token``.
-    let page = await this.getTaskEvents(taskId, { after: afterEventId, limit: pageSize, signal });
+    // 100 is the largest page the server returns.
+    let page = await this.getTaskEvents(taskId, { after: afterEventId, limit: 100, signal });
     collected.push(...page.data);
     while (page.pagination.has_more && page.pagination.next_token) {
       page = await this.getTaskEvents(taskId, {
         nextToken: page.pagination.next_token,
-        limit: pageSize,
+        limit: 100,
         signal,
       });
       collected.push(...page.data);
@@ -390,6 +464,15 @@ export class ApiClient {
     const res = await this.request<SuccessResponse<TraceUrlResponse>>(
       'GET',
       `/tasks/${encodeURIComponent(taskId)}/trace`,
+    );
+    return res.data;
+  }
+
+  /** GET /tasks/{task_id}/replay — operator replay bundle (#515). */
+  async getReplay(taskId: string): Promise<ReplayBundle> {
+    const res = await this.request<SuccessResponse<ReplayBundle>>(
+      'GET',
+      `/tasks/${encodeURIComponent(taskId)}/replay`,
     );
     return res.data;
   }
@@ -422,6 +505,34 @@ export class ApiClient {
     return res.data;
   }
 
+  /** POST /api-keys — mint a new platform API key (Cognito-authenticated). */
+  async createApiKey(req: CreateApiKeyRequest): Promise<CreateApiKeyResponse> {
+    const res = await this.request<SuccessResponse<CreateApiKeyResponse>>('POST', '/api-keys', req);
+    return res.data;
+  }
+
+  /** GET /api-keys — list platform API keys. */
+  async listApiKeys(opts?: {
+    includeRevoked?: boolean;
+    limit?: number;
+    nextToken?: string;
+  }): Promise<PaginatedResponse<ApiKeyDetail>> {
+    const params = new URLSearchParams();
+    if (opts?.includeRevoked) params.set('include_revoked', 'true');
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    if (opts?.nextToken) params.set('next_token', opts.nextToken);
+
+    const qs = params.toString();
+    const path = `/api-keys${qs ? `?${qs}` : ''}`;
+    return this.request<PaginatedResponse<ApiKeyDetail>>('GET', path);
+  }
+
+  /** DELETE /api-keys/{key_id} — revoke a platform API key. */
+  async revokeApiKey(keyId: string): Promise<ApiKeyDetail> {
+    const res = await this.request<SuccessResponse<ApiKeyDetail>>('DELETE', `/api-keys/${encodeURIComponent(keyId)}`);
+    return res.data;
+  }
+
   /** POST /slack/link — link a Slack account using a verification code. */
   async slackLink(code: string): Promise<SlackLinkResponse> {
     const res = await this.request<SuccessResponse<SlackLinkResponse>>('POST', '/slack/link', { code });
@@ -439,6 +550,24 @@ export class ApiClient {
     return res.data;
   }
 
+  /** DELETE /linear/workspaces/{slug} — deregister a Linear workspace.
+   *
+   * Server-side: revokes the registry row (or deletes it with `purge`) and
+   * deletes the per-workspace OAuth secret. Admin-only, enforced by the
+   * handler against the recorded installer identity. Project→repo mappings
+   * are not touched (they carry no workspace id — remove by project id). */
+  async linearRemoveWorkspace(
+    slug: string,
+    opts: { purge?: boolean } = {},
+  ): Promise<LinearRemoveWorkspaceResponse> {
+    const params = new URLSearchParams();
+    if (opts.purge) params.set('purge', 'true');
+    const qs = params.toString();
+    const path = `/linear/workspaces/${encodeURIComponent(slug)}${qs ? `?${qs}` : ''}`;
+    const res = await this.request<SuccessResponse<LinearRemoveWorkspaceResponse>>('DELETE', path);
+    return res.data;
+  }
+
   /** POST /jira/link — link a Jira account using a verification code.
    *
    * `dryRun: true` returns the identity attached to the code without
@@ -447,6 +576,57 @@ export class ApiClient {
     const body: Record<string, unknown> = { code };
     if (opts.dryRun) body.dry_run = true;
     const res = await this.request<SuccessResponse<JiraLinkResponse>>('POST', '/jira/link', body);
+    return res.data;
+  }
+
+  // --- Agent asset registry (#246) ---
+
+  // Registry (#246) commands target the SEPARATE registry API (its own API
+  // Gateway); getRegistryBaseUrl() resolves registry_api_url from config.
+
+  /** POST /registry/records — publish an asset record. */
+  async registryPublish(req: RegistryPublishRequest): Promise<RegistryRecordResponse> {
+    const res = await this.request<SuccessResponse<RegistryRecordResponse>>(
+      'POST', '/registry/records', req, undefined, undefined, this.getRegistryBaseUrl(),
+    );
+    return res.data;
+  }
+
+  /** GET /registry/resolve?ref=… — resolve a pinned ref to a single asset. */
+  async registryResolve(ref: string): Promise<RegistryResolveResponse> {
+    const res = await this.request<SuccessResponse<RegistryResolveResponse>>(
+      'GET',
+      `/registry/resolve?ref=${encodeURIComponent(ref)}`,
+      undefined, undefined, undefined, this.getRegistryBaseUrl(),
+    );
+    return res.data;
+  }
+
+  /** GET /registry/records — list assets (optionally filtered). */
+  async registryList(opts?: { kind?: string; namespace?: string }): Promise<RegistryListEntry[]> {
+    const params = new URLSearchParams();
+    if (opts?.kind) params.set('kind', opts.kind);
+    if (opts?.namespace) params.set('namespace', opts.namespace);
+    const qs = params.toString();
+    const res = await this.request<SuccessResponse<{ assets: RegistryListEntry[] }>>(
+      'GET',
+      `/registry/records${qs ? `?${qs}` : ''}`,
+      undefined, undefined, undefined, this.getRegistryBaseUrl(),
+    );
+    return res.data.assets;
+  }
+
+  /** GET /registry/records/{kind}/{namespace}/{name} — show all versions. */
+  async registryShow(
+    kind: string,
+    namespace: string,
+    name: string,
+  ): Promise<RegistryShowResponse> {
+    const res = await this.request<SuccessResponse<RegistryShowResponse>>(
+      'GET',
+      `/registry/records/${encodeURIComponent(kind)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`,
+      undefined, undefined, undefined, this.getRegistryBaseUrl(),
+    );
     return res.data;
   }
 }

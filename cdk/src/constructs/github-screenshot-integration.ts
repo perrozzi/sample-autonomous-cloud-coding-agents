@@ -18,7 +18,7 @@
  */
 
 import * as path from 'path';
-import { ArnFormat, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { ArnFormat, Aspects, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
@@ -30,6 +30,7 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { NagSuppressions } from 'cdk-nag';
 import { Construct } from 'constructs';
 import { ScreenshotBucket } from './screenshot-bucket';
+import { ComponentUaAspect } from './solution-ua-aspect';
 
 /** Async screenshot-processor Lambda timeout (seconds). */
 const PROCESSOR_TIMEOUT_SECONDS = 120;
@@ -39,6 +40,15 @@ const PROCESSOR_DLQ_RETENTION_DAYS = 14;
 
 /** DLQ-depth alarm metric period (minutes). */
 const DLQ_ALARM_PERIOD_MINUTES = 5;
+
+/** Processor Lambda-Errors alarm metric period (minutes). */
+const ERROR_ALARM_PERIOD_MINUTES = 5;
+
+/** Processor Lambda-Errors alarm evaluation range (periods). Paired with
+ *  `datapointsToAlarm: 1` below, this is 1-of-2, NOT 2-of-2: any single
+ *  breaching period alarms. Do not remove `datapointsToAlarm` — CloudWatch
+ *  would default it back to this value and a one-off crash would never fire. */
+const ERROR_ALARM_EVALUATION_PERIODS = 2;
 
 /** Async screenshot-processor Lambda memory (MB). */
 const PROCESSOR_MEMORY_MB = 512;
@@ -60,12 +70,25 @@ export interface GitHubScreenshotIntegrationProps {
 
   /**
    * Optional — when provided, the processor also tries to post the
-   * screenshot to a linked Linear issue. Resolved from the GitHub PR
-   * title/body via a Linear-identifier regex (e.g. `ABCA-42`), then
+   * screenshot to a linked Linear issue: the issue of the task that
+   * opened the PR, else the one resolved from the GitHub PR
+   * branch/title/body via a Linear-identifier regex (e.g. `ENG-42`) and
    * looked up across all `status='active'` workspaces in the registry
    * via Linear's `issueVcsBranchSearch` GraphQL.
    */
   readonly linearWorkspaceRegistryTable?: dynamodb.ITable;
+
+  /** Existing Jira registry for app-authored deployment preview feedback. */
+  readonly jiraWorkspaceRegistryTable?: dynamodb.ITable;
+
+  /**
+   * Optional — when provided, the processor persists the captured
+   * screenshot's public URL onto the deploy task's TaskRecord (keyed by the
+   * taskId in the deploy branch), so the orchestration reconciler can
+   * embed the integration node's combined preview in the parent epic panel.
+   * Unset → persistence is skipped (the PR + Linear comments still post).
+   */
+  readonly taskTable?: dynamodb.ITable;
 
   /**
    * Removal policy for the dedup table + screenshot bucket. Defaults
@@ -80,6 +103,7 @@ export interface GitHubScreenshotIntegrationProps {
    * (Amplify Hosting), `Deploy Preview <PR#>` (Netlify), or whatever
    * your GitHub Actions workflow passes. Set this when your provider
    * uses a different name and you want per-PR-only screenshots.
+   * Validated Amplify PR preview check runs bypass this filter.
    * @default 'Preview'
    */
   readonly screenshotTargetEnvironment?: string;
@@ -128,8 +152,28 @@ export class GitHubScreenshotIntegration extends Construct {
    *  "for operator inspection" that no operator is ever told to make. */
   public readonly processorDlqDepthAlarm: cloudwatch.Alarm;
 
+  /** Fires when the processor Lambda's ``Errors`` metric breaches. The
+   *  handler swallows its per-step operational failures (log + return),
+   *  so this metric ticks only on faults that ESCAPE the handler —
+   *  init-time crashes (missing env at cold start, bundling defect),
+   *  unhandled throws in an unguarded path, or the 120s hard timeout.
+   *  For that population it fires no later than — and, when the retry
+   *  ladder straddles a period boundary, one window before — the DLQ-depth
+   *  alarm (which waits for Lambda's async-retry ladder to land a message).
+   *  Follows the ``metricErrors`` shape of ``task-orchestrator.ts``
+   *  OrchestratorErrorAlarm, but is 1-of-2 (``datapointsToAlarm: 1``) where
+   *  that alarm is genuinely 2-of-2, and uses threshold 1 since any escaped
+   *  error here is significant. */
+  public readonly processorErrorAlarm: cloudwatch.Alarm;
+
   constructor(scope: Construct, id: string, props: GitHubScreenshotIntegrationProps) {
     super(scope, id);
+
+    // Solution-attribution component label (#319): every Lambda in this GitHub
+    // screenshot integration is part of the webhook ingest surface. One aspect
+    // labels them all (and any future function added here); the universal
+    // `app/` segment is set by the stack-level aspect.
+    Aspects.of(this).add(new ComponentUaAspect('webhook'));
 
     const removalPolicy = props.removalPolicy ?? RemovalPolicy.DESTROY;
 
@@ -192,16 +236,15 @@ export class GitHubScreenshotIntegration extends Construct {
         ...(props.linearWorkspaceRegistryTable && {
           LINEAR_WORKSPACE_REGISTRY_TABLE_NAME: props.linearWorkspaceRegistryTable.tableName,
         }),
+        ...(props.jiraWorkspaceRegistryTable && {
+          JIRA_WORKSPACE_REGISTRY_TABLE_NAME: props.jiraWorkspaceRegistryTable.tableName,
+        }),
+        ...(props.taskTable && {
+          TASK_TABLE_NAME: props.taskTable.tableName,
+        }),
       },
       bundling: commonBundling,
     });
-
-    NagSuppressions.addResourceSuppressions(processorDlq, [
-      {
-        id: 'AwsSolutions-SQS3',
-        reason: 'This queue IS the async-invoke DLQ for the processor Lambda — a DLQ for the DLQ would be infinite recursion',
-      },
-    ]);
 
     // Alarm on any record landing in the DLQ. The processor handler
     // swallows its own errors, so only init-time crashes reach this queue
@@ -216,6 +259,38 @@ export class GitHubScreenshotIntegration extends Construct {
       evaluationPeriods: 1,
       alarmDescription:
         'Screenshot webhook processor DLQ has failed async invocations — the screenshot pipeline is crashing before handling events',
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // Alarm on the processor's Errors metric (#284 AC). Complementary to
+    // the DLQ-depth alarm above, not redundant. The handler is best-effort
+    // by design — it catches its per-step operational failures (bad token,
+    // AgentCore/S3/comment-post errors) and returns success, so those
+    // surface as tagged log events, NOT as Lambda Errors. This alarm
+    // therefore fires on the faults that ESCAPE the handler: an init-time
+    // crash (missing env at cold start, bundling defect), an unhandled
+    // throw in an unguarded path, or the 120s hard timeout. That is the
+    // same failure class the DLQ eventually catches, but it is observable
+    // earlier: the Errors metric is stamped at invocation time, so this
+    // alarm fires no later than — and, when the retry ladder straddles a
+    // period boundary, one window before — the DLQ-depth alarm, which must
+    // wait for Lambda's async-retry ladder to land a message. threshold 1 / 1-of-2 eval periods matches the AC;
+    // the metricErrors shape follows ``task-orchestrator.ts``
+    // OrchestratorErrorAlarm (which uses threshold 3 — we use 1 because any
+    // escaped error here is significant).
+    this.processorErrorAlarm = new cloudwatch.Alarm(this, 'WebhookProcessorErrorAlarm', {
+      metric: this.webhookProcessorFn.metricErrors({
+        period: Duration.minutes(ERROR_ALARM_PERIOD_MINUTES),
+      }),
+      threshold: 1,
+      evaluationPeriods: ERROR_ALARM_EVALUATION_PERIODS,
+      // Fire on the FIRST breaching datapoint. Unset, this defaults to
+      // evaluationPeriods (2 consecutive), which for a sparse invocation
+      // metric means a single-event crash never alarms: its retries land
+      // in one period and NOT_BREACHING fills the neighbour.
+      datapointsToAlarm: 1,
+      alarmDescription:
+        'Screenshot webhook processor Lambda errors breached threshold — deploy-preview screenshots are failing (check IAM, AgentCore Browser quota, and dependency health)',
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
@@ -242,6 +317,75 @@ export class GitHubScreenshotIntegration extends Construct {
             resource: 'secret',
             arnFormat: ArnFormat.COLON_RESOURCE_NAME,
             resourceName: 'bgagent-linear-oauth-*',
+          }),
+        ],
+      }));
+    }
+
+    if (props.jiraWorkspaceRegistryTable) {
+      // The Jira OAuth resolver rotates refresh tokens and must persist the
+      // replacement token in the existing tenant-scoped secret. PutSecretValue
+      // enables that refresh path; it does not permit creating arbitrary secrets.
+      props.jiraWorkspaceRegistryTable.grantReadData(this.webhookProcessorFn);
+      this.webhookProcessorFn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['secretsmanager:GetSecretValue', 'secretsmanager:PutSecretValue'],
+        resources: [Stack.of(this).formatArn({
+          service: 'secretsmanager',
+          resource: 'secret',
+          arnFormat: ArnFormat.COLON_RESOURCE_NAME,
+          resourceName: 'bgagent-jira-oauth-*',
+        })],
+      }));
+    }
+
+    // Write access so the processor can persist screenshot_url onto the
+    // deploy task's TaskRecord (conditional UpdateItem). grantWriteData covers
+    // the UpdateItem; the handler's update is guarded by attribute_exists.
+    if (props.taskTable) {
+      props.taskTable.grantWriteData(this.webhookProcessorFn);
+      // iteration-UX: on an iteration re-deploy the processor resolves the
+      // issue's most-recent maturing-reply id via a Query on LinearIssueIndex
+      // (to append the `· [preview]` link to that reply). grantWriteData does
+      // NOT include dynamodb:Query nor the index ARN, so grant it narrowly —
+      // Query on just that one GSI, not blanket grantReadData on the table.
+      //
+      // findIterationReplyId then GetItems each candidate's `head_sha` on the
+      // BASE table to attribute the deploy to the right iteration when several
+      // iterations overlap. That GetItem read needs dynamodb:GetItem on the
+      // base-table ARN — the Query GSI grant does NOT cover it. Without this,
+      // the GetItem throws AccessDenied, is swallowed non-fatally, and the
+      // preview is captured + posted to the PR but never appended to the Linear
+      // iteration reply (observed in practice — the head_sha refinement was
+      // added without extending its IAM grant).
+      // The same GetItem grant serves the read that precedes every write:
+      // persistScreenshotUrl reads the repository of the task named by the
+      // branch and writes only onto a task of the deployment's repository.
+      // Without it no screenshot is stored and no tracker gets the preview.
+      // Each tracker's index only when that tracker is wired (ADR-024).
+      const issueIndexes = [
+        ...(props.linearWorkspaceRegistryTable ? ['LinearIssueIndex'] : []),
+        ...(props.jiraWorkspaceRegistryTable ? ['JiraIssueIndex'] : []),
+      ];
+      const taskTableName = props.taskTable.tableName;
+      if (issueIndexes.length > 0) {
+        this.webhookProcessorFn.addToRolePolicy(new iam.PolicyStatement({
+          actions: ['dynamodb:Query'],
+          resources: issueIndexes.map(indexName => Stack.of(this).formatArn({
+            service: 'dynamodb',
+            resource: 'table',
+            resourceName: `${taskTableName}/index/${indexName}`,
+            arnFormat: ArnFormat.SLASH_RESOURCE_NAME,
+          })),
+        }));
+      }
+      this.webhookProcessorFn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['dynamodb:GetItem'],
+        resources: [
+          Stack.of(this).formatArn({
+            service: 'dynamodb',
+            resource: 'table',
+            resourceName: props.taskTable.tableName,
+            arnFormat: ArnFormat.SLASH_RESOURCE_NAME,
           }),
         ],
       }));
@@ -297,7 +441,7 @@ export class GitHubScreenshotIntegration extends Construct {
     const webhookResource = githubResource.addResource('webhook');
     const webhookMethod = webhookResource.addMethod(
       'POST',
-      new apigw.LambdaIntegration(this.webhookFn),
+      new apigw.LambdaIntegration(this.webhookFn, { allowTestInvoke: false }),
       { authorizationType: apigw.AuthorizationType.NONE },
     );
 
@@ -330,7 +474,7 @@ export class GitHubScreenshotIntegration extends Construct {
       },
       {
         id: 'AwsSolutions-IAM5',
-        reason: 'AgentCore Browser sessions are ephemeral and have no per-resource ARN; the data-plane API requires wildcards. S3 PutObject uses CDK grant helpers that expand to bucket/* wildcards.',
+        reason: 'AgentCore Browser sessions are ephemeral and have no per-resource ARN; the data-plane API requires wildcards. S3 PutObject uses CDK grant helpers that expand to bucket/* wildcards. Secrets Manager access is prefix-scoped to bgagent-linear-oauth-* and bgagent-jira-oauth-* for tenant token refresh.',
       },
     ], true);
 

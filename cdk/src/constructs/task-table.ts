@@ -20,6 +20,9 @@
 import { RemovalPolicy } from 'aws-cdk-lib';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import { Construct } from 'constructs';
+import { JIRA_ISSUE_INDEX_NAME, LINEAR_ISSUE_INDEX_NAME } from './task-table-indexes';
+
+export { JIRA_ISSUE_INDEX_NAME } from './task-table-indexes';
 
 /**
  * Properties for TaskTable construct.
@@ -47,20 +50,36 @@ export interface TaskTableProps {
 /**
  * DynamoDB table for persisting task state across the agent lifecycle.
  *
- * Schema: task_id (PK) with three GSIs for querying by user+status,
- * by status (queue processing), and by idempotency key (dedup).
+ * Schema: task_id (PK) with GSIs for querying by user+status, by status
+ * (queue processing), by idempotency key (dedup), and by Jira issue.
  *
  * GSIs:
- * - UserStatusIndex (PK: user_id, SK: status_created_at) — "my tasks" queries
+ * - UserStatusIndex (PK: user_id, SK: status_created_at) — a user's tasks by
+ *   status (queue position, active-task counts; the scoreboard's finished
+ *   tasks by finish time)
+ * - UserCreatedAtIndex (PK: user_id, SK: created_at) — the task list, newest first
  * - StatusIndex (PK: status, SK: created_at) — queue processing, monitoring
  * - IdempotencyIndex (PK: idempotency_key) — sparse index for dedup
+ * - LinearIssueIndex (PK: linear_issue_id, SK: created_at) — sparse; resolve a
+ *   Linear issue back to its newest ABCA task + PR (the standalone
+ *   comment trigger)
+ * - JiraIssueIndex (PK: jira_issue_identity, SK: created_at) — sparse index
+ *   for resolving a Jira issue to its newest PR-producing task (#640)
  */
 export class TaskTable extends Construct {
   /**
    * GSI name for querying tasks by user and status.
-   * PK: user_id, SK: status_created_at (composite: `{status}#{created_at}`).
+   * PK: user_id, SK: status_created_at (composite: `{status}#{ISO time the status
+   * was entered}`, rewritten by every status change).
    */
   public static readonly USER_STATUS_INDEX = 'UserStatusIndex';
+
+  /**
+   * GSI name for listing a user's tasks newest first (GET /tasks).
+   * PK: user_id, SK: created_at. UserStatusIndex cannot serve the list: its
+   * sort key begins with the status, so a read comes back grouped by status.
+   */
+  public static readonly USER_CREATED_AT_INDEX = 'UserCreatedAtIndex';
 
   /**
    * GSI name for querying tasks by status.
@@ -73,6 +92,22 @@ export class TaskTable extends Construct {
    * PK: idempotency_key. Sparse index — only items with the key are projected.
    */
   public static readonly IDEMPOTENCY_INDEX = 'IdempotencyIndex';
+
+  /**
+   * GSI name for resolving a Linear issue → its newest ABCA task + PR.
+   * PK: linear_issue_id, SK: created_at (newest task wins). Sparse —
+   * only Linear-origin tasks (which write the top-level ``linear_issue_id``
+   * attribute) are projected; GitHub/Slack/API tasks are absent. Powers the
+   * standalone ``@bgagent`` comment trigger on a plain (non-orchestration)
+   * issue, where no orchestration row records the issue→PR link.
+   */
+  public static readonly LINEAR_ISSUE_INDEX = LINEAR_ISSUE_INDEX_NAME;
+
+  /**
+   * GSI for resolving a tenant-scoped Jira issue to its newest ABCA task.
+   * PK: jira_issue_identity (`{cloudId}#{issueKey}`), SK: created_at.
+   */
+  public static readonly JIRA_ISSUE_INDEX = JIRA_ISSUE_INDEX_NAME;
 
   /**
    * The underlying DynamoDB table. Use this to grant access or read the table name.
@@ -93,6 +128,18 @@ export class TaskTable extends Construct {
       pointInTimeRecoverySpecification: {
         pointInTimeRecoveryEnabled: props.pointInTimeRecovery ?? true,
       },
+      // NEW_IMAGE stream feeds the combined terminal-task reconciler
+      // (`OrchestrationReconciler`), which releases dependency-unblocked
+      // children, rolls up monthly budget spend and writes the factory
+      // scoreboard metric line. This is deliberately on TaskTable rather than
+      // TaskEventsTable, whose stream is already at its 2-consumer limit
+      // (FanOutConsumer + ApprovalMetricsPublisher; see TaskEventsTable). It
+      // uses one of TaskTable's two DynamoDB Streams consumer slots. NEW_IMAGE
+      // contains every field the first two need; the third takes the record
+      // from the write that claims the task.
+      // Enabling a stream on an existing table is an in-place CFN update
+      // (no table replacement).
+      stream: dynamodb.StreamViewType.NEW_IMAGE,
       removalPolicy: props.removalPolicy ?? RemovalPolicy.DESTROY,
     });
 
@@ -117,6 +164,45 @@ export class TaskTable extends Construct {
       indexName: TaskTable.IDEMPOTENCY_INDEX,
       partitionKey: { name: 'idempotency_key', type: dynamodb.AttributeType.STRING },
       projectionType: dynamodb.ProjectionType.KEYS_ONLY,
+    });
+
+    // GSI: Linear issue → newest ABCA task + PR (sparse — only Linear-origin
+    // tasks carry the top-level linear_issue_id), for the standalone comment
+    // trigger. INCLUDE-projects just the fields the trigger reads, so
+    // the index stays lean (no full-item copy on every task write).
+    this.table.addGlobalSecondaryIndex({
+      indexName: TaskTable.LINEAR_ISSUE_INDEX,
+      partitionKey: { name: 'linear_issue_id', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'created_at', type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.INCLUDE,
+      // NOTE: a GSI's projection CANNOT be changed in place — DynamoDB rejects it
+      // ("Cannot update GSI's properties other than Provisioned Throughput…";
+      // observed when deploying the iteration reply). So the iteration reply's
+      // running-total query does a per-task GetItem for cost_usd rather than
+      // widening this projection. Keep this list as-is unless you create a NEW
+      // index with a different name.
+      nonKeyAttributes: ['pr_url', 'pr_number', 'status', 'repo', 'user_id', 'channel_metadata'],
+    });
+
+    // GSI: Jira issue → newest PR-producing task (#640 comment-triggered PR
+    // iteration). Sparse: only Jira-origin tasks with issue metadata carry the
+    // top-level jira_issue_identity attribute. Same lean INCLUDE projection as
+    // the Linear index above — just the fields the comment-trigger resolver reads.
+    this.table.addGlobalSecondaryIndex({
+      indexName: TaskTable.JIRA_ISSUE_INDEX,
+      partitionKey: { name: 'jira_issue_identity', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'created_at', type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.INCLUDE,
+      nonKeyAttributes: ['pr_url', 'pr_number', 'status', 'repo', 'user_id', 'channel_metadata'],
+    });
+
+    // GSI: list a user's tasks newest first (GET /tasks). Declared last so that a
+    // deployed table sees one index appended and no attribute definition moved.
+    this.table.addGlobalSecondaryIndex({
+      indexName: TaskTable.USER_CREATED_AT_INDEX,
+      partitionKey: { name: 'user_id', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'created_at', type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.ALL,
     });
   }
 }

@@ -1,7 +1,7 @@
 """Unit tests for runner.py helpers.
 
-The full ``run_agent`` path is integration-tested via test_pipeline.py
-with a mocked ``pipeline.run_agent``. This module covers the narrower
+Pipeline tests mock ``pipeline.run_agent``; they do not exercise its SDK loop.
+This module covers client/broker ownership and the narrower
 ``_initialize_policy_engine_and_hooks`` helper extracted in Chunk 7 so
 the policy-engine bootstrap + ``pre_approvals_loaded`` emission can be
 verified without spinning up the Claude Agent SDK client.
@@ -9,11 +9,35 @@ verified without spinning up the Claude Agent SDK client.
 
 from __future__ import annotations
 
+import asyncio
+import gzip
+import json
+import subprocess
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from models import TaskConfig
-from runner import _FULL_TOOL_SURFACE, _initialize_policy_engine_and_hooks, _resolve_allowed_tools
+import claude_agent_sdk as sdk
+import pytest
+
+import runner
+from clarification_tool import CLARIFICATION_SERVER_NAME, CLARIFICATION_TOOL_NAME
+from gateway_tools import GATEWAY_SERVER_NAME
+from models import AgentResult, TaskConfig, TokenUsage
+from runner import (
+    _CLAUDE_VERSION_PROBE_TIMEOUT_S,
+    _DISALLOWED_TOOLS,
+    _FULL_TOOL_SURFACE,
+    _initialize_policy_engine_and_hooks,
+    _log_claude_cli_version,
+    _register_gateway_server,
+    _resolve_allowed_tools,
+    _resolve_setting_sources,
+    _setup_agent_env,
+    _setup_bedrock_cost_attribution,
+)
+from telemetry import _TrajectoryWriter
+from workflow import load_workflow
 
 
 def _config(**overrides: Any) -> TaskConfig:
@@ -29,6 +53,123 @@ def _config(**overrides: Any) -> TaskConfig:
     }
     base.update(overrides)
     return TaskConfig(**base)
+
+
+class TestBlueprintCedarPolicyBootstrap:
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            '@tier ( "soft" )',
+            '// Previously used @tier("hard").\n@tier("soft")',
+        ],
+    )
+    @patch("hooks.build_hook_matchers")
+    def test_cedar_recognizes_the_tier_despite_formatting_or_comments(
+        self, _mock_build_hooks, annotation
+    ):
+        policy = (
+            f'{annotation}\n@rule_id("review_report")\n'
+            'forbid (principal, action == Agent::Action::"execute_bash", resource)\n'
+            '  when { context.command == "echo report" };'
+        )
+        engine, _ = _initialize_policy_engine_and_hooks(
+            config=_config(cedar_policies=[policy]), trajectory=None, progress=MagicMock()
+        )
+        decision = engine.evaluate_tool_use("Bash", {"command": "echo report"})
+        assert decision.outcome == "require_approval"
+        assert decision.matching_rule_ids == ("review_report",)
+
+
+class TestClaudeSessionOwnership:
+    @pytest.mark.parametrize("microvm", [False, True])
+    @pytest.mark.parametrize(
+        "failure", [None, "connect", "query", "receive", "cancel", "hook-denied"]
+    )
+    def test_broker_selection_and_cleanup_on_every_session_exit(
+        self, monkeypatch, microvm, failure
+    ):
+        import claude_agent_sdk
+
+        import microvm_credentials
+        import microvm_lifecycle
+
+        config = _config()
+        context = microvm_lifecycle.register_task(config.task_id, "vm") if microvm else None
+        client = MagicMock()
+        client.connect = AsyncMock()
+        client.query = AsyncMock()
+        client.disconnect = AsyncMock()
+        if failure in {"connect", "query"}:
+            getattr(client, failure).side_effect = RuntimeError("synthetic failure")
+
+        async def messages():
+            if failure == "receive":
+                raise RuntimeError("synthetic receive failure")
+            if failure == "cancel":
+                raise asyncio.CancelledError
+            if failure == "hook-denied":
+                if context is not None:
+                    await context.tool_started("denied-call")
+                    await context.tool_started("other-active-call")
+                yield claude_agent_sdk.UserMessage(
+                    content=[
+                        claude_agent_sdk.ToolResultBlock(
+                            tool_use_id="denied-call",
+                            content="Project hook denied",
+                            is_error=True,
+                        ),
+                    ]
+                )
+                if context is not None:
+                    assert context.diagnostic_snapshot()["active_tools"] == 1
+                    assert "other-active-call" in context._tools
+            yield claude_agent_sdk.ResultMessage(
+                subtype="success",
+                duration_ms=1,
+                duration_api_ms=1,
+                is_error=False,
+                num_turns=0,
+                session_id="synthetic",
+                total_cost_usd=0,
+                usage={},
+            )
+
+        client.receive_response = messages
+        make_client = MagicMock(return_value=client)
+        monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", make_client)
+        broker = MagicMock()
+        broker.environment = {"ABCA_MICROVM_CREDENTIAL_BROKER": "1"}
+        make_broker = MagicMock(return_value=broker)
+        monkeypatch.setattr(microvm_credentials, "ScopedCredentialBroker", make_broker)
+        monkeypatch.setattr(runner, "_setup_agent_env", lambda _config: None)
+        monkeypatch.setattr(runner, "_log_claude_cli_version", lambda: None)
+        monkeypatch.setattr(runner, "_initialize_policy_engine_and_hooks", lambda **_kw: (None, {}))
+        monkeypatch.setattr(runner, "_register_gateway_server", lambda _servers: None)
+        monkeypatch.setattr(runner, "build_clarification_server", lambda: None)
+        monkeypatch.setattr(runner, "_ProgressWriter", MagicMock())
+        monkeypatch.setattr(runner, "log_error_cw", MagicMock())
+        try:
+            if failure == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    asyncio.run(runner.run_agent("probe", "probe", config, trajectory=MagicMock()))
+            else:
+                result = asyncio.run(
+                    runner.run_agent("probe", "probe", config, trajectory=MagicMock())
+                )
+                expected = "error" if failure not in {None, "hook-denied"} else "success"
+                assert result.status == expected
+            options = make_client.call_args.kwargs["options"]
+            if microvm:
+                make_broker.assert_called_once_with(context)
+                assert options.env == broker.environment
+                broker.close.assert_called_once()
+            else:
+                make_broker.assert_not_called()
+                assert options.env == {}
+            client.disconnect.assert_awaited_once()
+        finally:
+            if context is not None:
+                microvm_lifecycle.unregister_task(context)
 
 
 class TestInitializePolicyEngineAndHooks:
@@ -295,3 +436,945 @@ class TestResolveAllowedTools:
         assert _resolve_allowed_tools(config) == restricted
         assert "Bash" not in _resolve_allowed_tools(config)
         assert "Write" not in _resolve_allowed_tools(config)
+
+
+class TestBedrockCostAttribution:
+    """#215: wire Claude Code's Bedrock attribution channels (creds + header)."""
+
+    def test_writes_attribution_file_and_sets_metadata_header_when_role_set(self, monkeypatch):
+        monkeypatch.setenv("AGENT_SESSION_ROLE_ARN", "arn:aws:iam::1:role/SR")
+        monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+        config = _config(user_id="alice", repo_url="owner/repo", task_id="t-9")
+
+        with patch("bedrock_creds_helper.write_attribution_file") as mock_write:
+            _setup_bedrock_cost_attribution(config)
+
+        role_arn, tags = mock_write.call_args.args
+        assert role_arn == "arn:aws:iam::1:role/SR"
+        assert {"Key": "user_id", "Value": "alice"} in tags
+
+        header = __import__("os").environ["ANTHROPIC_CUSTOM_HEADERS"]
+        name, _, value = header.partition(": ")
+        assert name == "X-Amzn-Bedrock-Request-Metadata"
+        import json as _json
+
+        assert _json.loads(value) == {
+            "user_id": "alice",
+            "repo": "owner/repo",
+            "task_id": "t-9",
+        }
+
+    def test_no_attribution_file_when_role_unset_but_header_still_set(self, monkeypatch):
+        # Local/dev: no SessionRole → no tagged creds (helper fails open), but the
+        # invocation-log metadata header is still useful and harmless.
+        monkeypatch.delenv("AGENT_SESSION_ROLE_ARN", raising=False)
+        config = _config(user_id="bob", repo_url="o/r", task_id="t-1")
+        with patch("bedrock_creds_helper.write_attribution_file") as mock_write:
+            _setup_bedrock_cost_attribution(config)
+        mock_write.assert_not_called()
+        assert "X-Amzn-Bedrock-Request-Metadata" in __import__("os").environ.get(
+            "ANTHROPIC_CUSTOM_HEADERS", ""
+        )
+
+
+class TestToolSurfaceHardening:
+    """The off-session/defer vectors are hard-blocked via disallowed_tools (not
+    the allow-list, which is auto-approve only), and repo-less tasks load no
+    on-disk settings. Regression guard for the background-Workflow bug where a
+    repo-less task launched a detached Workflow and finalized prematurely."""
+
+    def test_workflow_task_agent_are_disallowed(self):
+        # These must be present so they are removed from the model's context
+        # even under permission_mode="bypassPermissions".
+        assert "Workflow" in _DISALLOWED_TOOLS
+        assert "Task" in _DISALLOWED_TOOLS
+        assert "Agent" in _DISALLOWED_TOOLS
+
+    def test_disallowed_tool_set_is_pinned(self):
+        # #523: the block list is hand-enumerated ("name varies by CLI version"),
+        # so a silent drop/rename would reopen the detached-work bug with nothing
+        # to catch it. Pin the exact set — a deliberate change must update this,
+        # forcing a look at whether a renamed off-session tool needs adding.
+        assert set(_DISALLOWED_TOOLS) == {
+            "Workflow",
+            "Task",
+            "Agent",
+            "Monitor",
+            "SendMessage",
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "ScheduleWakeup",
+        }
+
+    def test_repo_less_loads_no_setting_sources(self):
+        # requires_repo=False → no cloned repo → load nothing (keeps stray
+        # on-disk skills that could spawn a background Workflow out of reach).
+        config = _config(requires_repo=False, repo_url="", github_token="")
+        assert _resolve_setting_sources(config) == []
+
+    def test_repo_bound_loads_project_settings(self):
+        config = _config(requires_repo=True)
+        assert _resolve_setting_sources(config) == ["project"]
+
+    def test_repo_optional_with_repo_loads_project_settings(self):
+        # #523: a repo-optional workflow (requires_repo=False) GIVEN a repo takes
+        # the clone path (pipeline gates on `not requires_repo and not repo_url`),
+        # so it must load the cloned repo's ``.claude/`` config. Keying on
+        # requires_repo would wrongly drop it — key on repo presence.
+        config = _config(requires_repo=False, repo_url="owner/repo")
+        assert _resolve_setting_sources(config) == ["project"]
+
+
+class TestSetupAgentEnv:
+    """Environment the Claude Code subprocess inherits."""
+
+    def test_haiku_model_env_is_set_from_config(self, monkeypatch):
+        # The env var is now sourced from config.haiku_model (not hardcoded), so
+        # it is per-task overridable like ANTHROPIC_MODEL. Regression: bare
+        # foundation-model id 400s on Bedrock — WebFetch's Haiku sub-calls hit
+        # this — so config's default must be the us.* inference profile.
+        import os
+
+        # _setup_agent_env writes ANTHROPIC_DEFAULT_HAIKU_MODEL,
+        # CLAUDE_CODE_USE_BEDROCK and CLAUDE_CODE_MODEL_CATALOG straight to
+        # os.environ. Pre-claim them through monkeypatch so its teardown restores
+        # them and this test can't leak into order-dependent neighbors (#523).
+        monkeypatch.setenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", "")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "")
+        monkeypatch.setenv("CLAUDE_CODE_MODEL_CATALOG", "")
+
+        config = _config(haiku_model="us.anthropic.claude-haiku-4-5-20251001-v1:0")
+        _setup_agent_env(config)
+        assert (
+            os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"]
+            == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        )
+
+    def test_model_catalog_is_switched_off(self, monkeypatch):
+        # Claude Code 2.1.311 and later fetch model settings on Bedrock from
+        # downloads.claude.ai unless this variable says "off". The platform's DNS
+        # allowlist does not name that host, and a task keeps the model table of
+        # the pinned CLI, whatever value the process was started with.
+        import os
+
+        monkeypatch.setenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", "")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "")
+        monkeypatch.setenv("CLAUDE_CODE_MODEL_CATALOG", "on")
+
+        _setup_agent_env(_config())
+        assert os.environ["CLAUDE_CODE_MODEL_CATALOG"] == "off"
+
+    def test_instrumentation_variables_are_removed_from_the_process(self, monkeypatch):
+        # The Claude Code CLI and what it starts (the Bash tool, so the target
+        # repository's own Python) inherit os.environ. What the agent's
+        # opentelemetry-instrument wrapper put there would make that Python try
+        # to instrument itself with packages only the agent has.
+        import os
+
+        for name in (
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_MODEL_CATALOG",
+        ):
+            monkeypatch.setenv(name, "")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+        monkeypatch.setenv("OTEL_PYTHON_DISTRO", "aws_distro")
+        instrumentation = "/opt/venv/lib/opentelemetry/instrumentation/auto_instrumentation"
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join((instrumentation, "/repo/src")))
+
+        _setup_agent_env(_config())
+
+        assert [name for name in os.environ if name.startswith("OTEL_")] == []
+        assert os.environ["PYTHONPATH"] == "/repo/src"
+
+    def test_python_path_of_instrumentation_only_is_removed(self, monkeypatch):
+        import os
+
+        for name in (
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_MODEL_CATALOG",
+        ):
+            monkeypatch.setenv(name, "")
+        monkeypatch.setenv("PYTHONPATH", "/opt/venv/lib/opentelemetry/instrumentation")
+
+        _setup_agent_env(_config())
+
+        assert "PYTHONPATH" not in os.environ
+
+    def test_config_default_haiku_model_is_an_inference_profile(self):
+        # The platform default (no override) must be a GEO-PREFIXED profile, never a
+        # bare foundation-model id — Claude 4.x cannot be invoked on-demand by bare
+        # id. Asserted as "has a geo prefix" rather than "starts with us.": the
+        # geography is a deploy-time choice (bedrockGeoRegion), so pinning one here
+        # would fail the moment the platform default moves, which tells us nothing
+        # about the property that matters.
+        geos = ("global.", "us.", "us-gov.", "eu.", "apac.", "jp.", "au.")
+        assert _config().haiku_model.startswith(geos)
+
+
+class TestClaudeCliVersionProbe:
+    """The diagnostic probe that killed every MicroVM task at turn 0 (P2-F5).
+
+    ``agent/src/runner.py`` used ``timeout=10`` on ``claude --version``. On the
+    ``lambda-microvm`` backend that failed EVERY task, reproducibly:
+
+        TimeoutExpired: Command '['claude', '--version']' timed out after 10 seconds
+
+    The binary answers in under a second in the same image locally; it is a 225 MiB
+    statically linked ELF whose pages had never been touched before the snapshot was
+    captured, so the first ``exec`` on a restored guest had to fault them all in.
+    The primary fix is warming it in ``/ready`` (``server._warm_snapshot_binaries``);
+    this bound is the backstop, and the point of these tests is that it stays loose.
+    """
+
+    def test_the_version_probe_bound_is_loose_enough_for_a_cold_start(self):
+        # A version string for a log line: nothing branches on it, and the failure
+        # mode is a dead task. Any cold-start environment must fit inside it.
+        assert _CLAUDE_VERSION_PROBE_TIMEOUT_S >= 60
+
+    def test_the_probe_passes_that_timeout_to_the_version_call_only(self, monkeypatch):
+        calls: list[tuple[list[str], float]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((list(argv), kwargs["timeout"]))
+            return MagicMock(returncode=0, stdout="/usr/bin/claude\n")
+
+        monkeypatch.setattr(runner.subprocess, "run", fake_run)
+        _log_claude_cli_version()
+
+        assert calls[0][0] == ["which", "claude"]
+        assert calls[1][0] == ["claude", "--version"]
+        # The PATH lookup keeps its tight bound — it touches none of the 225 MiB —
+        # while the exec that DOES gets the loose one. Sharing one number would
+        # either loosen a lookup that cannot hang or re-tighten the exec that can.
+        assert calls[1][1] == _CLAUDE_VERSION_PROBE_TIMEOUT_S
+        assert calls[0][1] < calls[1][1]
+
+    def test_a_missing_cli_warns_and_skips_the_version_call(self, monkeypatch):
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(list(argv))
+            return MagicMock(returncode=1, stdout="")
+
+        monkeypatch.setattr(runner.subprocess, "run", fake_run)
+        _log_claude_cli_version()
+        # No point exec'ing a binary `which` could not find — and no exception:
+        # this is diagnostics, so it must never be the thing that fails a task.
+        assert calls == [["which", "claude"]]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            subprocess.TimeoutExpired(["claude", "--version"], 60),
+            FileNotFoundError(2, "No such file or directory", "claude"),
+            PermissionError(13, "Permission denied", "claude"),
+        ],
+        ids=["timeout", "missing-binary", "not-executable"],
+    )
+    def test_a_failing_version_call_warns_instead_of_killing_the_task(
+        self, monkeypatch, capfd, error
+    ):
+        # The other half of P2-F5. A looser timeout makes the 10 s failure unlikely,
+        # not impossible — and a probe whose entire output is a log line must not be
+        # able to end a task at turn 0 no matter how it fails.
+        def fake_run(argv, **_kwargs):
+            if argv[0] == "which":
+                return MagicMock(returncode=0, stdout="/usr/bin/claude\n")
+            raise error
+
+        monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+        _log_claude_cli_version()  # must not raise
+
+        out = capfd.readouterr().out
+        assert "claude CLI version probe failed (non-fatal)" in out
+        assert type(error).__name__ in out
+        # Degraded, not silent — and NOT reported as a successful probe.
+        assert "claude CLI:" not in out
+
+    def test_a_failing_path_lookup_also_only_warns(self, monkeypatch, capfd):
+        # `which` itself can be absent on a minimal image; same rule applies.
+        def fake_run(_argv, **_kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "which")
+
+        monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+        _log_claude_cli_version()
+
+        assert "claude CLI version probe failed (non-fatal)" in capfd.readouterr().out
+
+    def test_run_agent_invokes_the_cli_version_probe(self):
+        sentinel = RuntimeError("stop after version probe")
+        with (
+            patch.object(runner, "_setup_agent_env"),
+            patch.object(runner, "_log_claude_cli_version", side_effect=sentinel) as probe,
+        ):
+            try:
+                asyncio.run(runner.run_agent("prompt", "system", _config()))
+            except RuntimeError as error:
+                assert error is sentinel
+            else:
+                raise AssertionError("run_agent continued past the version probe")
+
+        probe.assert_called_once_with()
+
+
+class TestRegisterGatewayServer:
+    """The runner-side wiring that registers the AgentCore Gateway bridge.
+
+    ``gateway_tools`` unit tests cover ``build_gateway_server`` itself; these
+    pin the ``run_agent`` registration path — that a built server lands under
+    ``GATEWAY_SERVER_NAME`` and that a disabled bridge adds nothing (#641 P1
+    review flagged this wiring as untested / N6).
+    """
+
+    def test_registers_built_server_under_gateway_name(self):
+        sentinel = object()
+        with patch("runner.build_gateway_server", return_value=sentinel) as mock_build:
+            mcp_servers: dict[str, Any] = {}
+            _register_gateway_server(mcp_servers)
+        mock_build.assert_called_once_with()
+        assert mcp_servers == {GATEWAY_SERVER_NAME: sentinel}
+
+    def test_no_registration_when_bridge_disabled(self):
+        # build_gateway_server returns None when the feature is off (URL unset)
+        # or the SDK is missing — the runner must then offer no gateway tool.
+        with patch("runner.build_gateway_server", return_value=None):
+            mcp_servers: dict[str, Any] = {}
+            _register_gateway_server(mcp_servers)
+        assert mcp_servers == {}
+
+    def test_preserves_other_servers_already_registered(self):
+        # Registration must be additive — a pre-registered server (e.g. the
+        # clarification tool) is left untouched.
+        sentinel = object()
+        existing = object()
+        with patch("runner.build_gateway_server", return_value=sentinel):
+            mcp_servers: dict[str, Any] = {"clarification": existing}
+            _register_gateway_server(mcp_servers)
+        assert mcp_servers == {
+            "clarification": existing,
+            GATEWAY_SERVER_NAME: sentinel,
+        }
+
+
+def _run_agent(
+    monkeypatch, *messages: Any, config: TaskConfig | None = None, **run_agent_kwargs: Any
+) -> SimpleNamespace:
+    """Run ``run_agent`` over ``messages`` in place of what the Claude Code CLI sends.
+
+    The SDK client is replaced, so no CLI is started and nothing reaches Bedrock;
+    the environment setup, the version probe, the policy engine and the gateway
+    bridge are stubbed too. An exception among ``messages`` is raised in its place:
+    a session that breaks off. ``run_agent_kwargs`` (``cwd``, ``trajectory``) are
+    passed on. Returns the ``AgentResult``, the progress writer the run wrote its
+    events to (a mock), the options the client was built with and the hooks that
+    stand in for those of the policy engine.
+    """
+    seen: dict[str, Any] = {}
+    hooks: dict[str, Any] = {}
+
+    class Client:
+        def __init__(self, options):
+            seen["options"] = options
+
+        async def connect(self):
+            pass
+
+        async def query(self, prompt):
+            pass
+
+        async def receive_response(self):
+            for message in messages:
+                if isinstance(message, Exception):
+                    raise message
+                yield message
+
+        async def disconnect(self):
+            pass
+
+    progress = MagicMock()
+    monkeypatch.setattr(sdk, "ClaudeSDKClient", Client)
+    monkeypatch.setattr(runner, "_setup_agent_env", lambda _config: None)
+    monkeypatch.setattr(runner, "_log_claude_cli_version", lambda: None)
+    monkeypatch.setattr(runner, "_initialize_policy_engine_and_hooks", lambda **_kw: (None, hooks))
+    monkeypatch.setattr(runner, "_register_gateway_server", lambda _servers: None)
+    monkeypatch.setattr(runner, "_ProgressWriter", MagicMock(return_value=progress))
+    result: AgentResult = asyncio.run(
+        runner.run_agent("prompt", "system", config or _config(), **run_agent_kwargs)
+    )
+    return SimpleNamespace(result=result, progress=progress, options=seen["options"], hooks=hooks)
+
+
+def _result(**fields: Any) -> sdk.ResultMessage:
+    """The message that ends a run; a clean one unless ``fields`` say otherwise."""
+    base: dict[str, Any] = {
+        "subtype": "success",
+        "duration_ms": 1200,
+        "duration_api_ms": 900,
+        "is_error": False,
+        "num_turns": 1,
+        "session_id": "session",
+    }
+    base.update(fields)
+    return sdk.ResultMessage(**base)
+
+
+class TestClarificationToolIsOfferedPerWorkflow:
+    """``request_clarification`` holds a task for the requester's answer. Only the
+    lane that opens a pull request reads the question the agent asked through it:
+    a workflow whose pipeline path ignores the question must not be given the tool,
+    or the tool tells the model that its question will be posted and nothing is."""
+
+    @staticmethod
+    def _offered(monkeypatch, workflow_id: str) -> bool:
+        config = _config(resolved_workflow={"id": workflow_id, "version": "1.0.0"})
+        options = _run_agent(monkeypatch, _result(), config=config).options
+        return (
+            CLARIFICATION_SERVER_NAME in options.mcp_servers
+            and CLARIFICATION_TOOL_NAME in options.allowed_tools
+        )
+
+    def test_new_task_workflow_is_offered_the_tool(self, monkeypatch):
+        assert self._offered(monkeypatch, "coding/new-task-v1") is True
+
+    @pytest.mark.parametrize("workflow_id", sorted(runner._NO_CLARIFICATION_WORKFLOW_IDS))
+    def test_excluded_workflow_is_one_that_ships_and_is_not_offered_the_tool(
+        self, monkeypatch, workflow_id
+    ):
+        # An id that no workflow file has excludes nothing.
+        assert load_workflow(workflow_id).id == workflow_id
+        assert self._offered(monkeypatch, workflow_id) is False
+
+    def test_research_workflow_is_not_offered_the_tool(self, monkeypatch):
+        # Repo-less: its result is the agent's last message, uploaded as the
+        # artifact. A question asked through the tool would be dropped and the
+        # task would end COMPLETED.
+        assert self._offered(monkeypatch, "knowledge/web-research-v1") is False
+
+
+class TestOptionsOfTheSdkClient:
+    """``run_agent`` hands the SDK client one options object. The tool lock, the
+    policy hooks and the limits of the task all travel in it, and the session runs
+    without whatever that call leaves out. The helpers that compute the pieces have
+    tests of their own; these check that the pieces arrive."""
+
+    def test_session_gets_the_tool_lock_the_hooks_and_the_limits_of_the_task(self, monkeypatch):
+        config = _config(max_turns=7, max_budget_usd=1.5)
+        run = _run_agent(monkeypatch, _result(), config=config, cwd="/w")
+
+        options = run.options
+        # The one hard lock on the tools that leave work running after the
+        # session: under bypassPermissions ``allowed_tools`` restricts nothing.
+        assert options.disallowed_tools == _DISALLOWED_TOOLS
+        # Cedar policy, output screening, cancellation and nudges all run as hooks.
+        assert options.hooks is run.hooks
+        assert options.permission_mode == "bypassPermissions"
+        assert options.setting_sources == ["project"]
+        assert options.system_prompt == "system"
+        assert options.cwd == "/w"
+        assert options.max_turns == 7
+        assert options.max_budget_usd == 1.5
+
+    def test_read_only_task_gets_neither_a_write_tool_nor_the_clarification_tool(self, monkeypatch):
+        config = _config(read_only=True, allowed_tools=["Bash", "Read", "Write", "Edit"])
+        options = _run_agent(monkeypatch, _result(), config=config).options
+
+        assert options.allowed_tools == ["Bash", "Read"]
+        assert options.mcp_servers == {}
+
+
+class TestCleanResult:
+    """The message that ends a run says how the run went. The runner copies it onto
+    the ``AgentResult``: the pipeline takes the task's verdict, its cost and its
+    token counts from there, and the final text is what a task without a repository
+    delivers."""
+
+    def test_status_final_text_cost_and_usage_are_recorded(self, monkeypatch):
+        run = _run_agent(
+            monkeypatch,
+            _result(
+                result="The cache is never invalidated.",
+                total_cost_usd=0.42,
+                usage={"input_tokens": 1200, "output_tokens": 340},
+            ),
+        )
+
+        assert run.result.status == "success"
+        assert run.result.result_text == "The cache is never invalidated."
+        assert run.result.cost_usd == 0.42
+        assert run.result.session_id == "session"
+        assert run.result.usage == TokenUsage(input_tokens=1200, output_tokens=340)
+
+
+# Credential-shaped values, assembled here so that this file holds no such literal:
+# an AWS access key id, a GitHub token in a git URL, the value of a token header.
+_AWS_KEY_ID = "AKIA" + "IOSFODNN7EXAMPLE"
+_GIT_URL_TOKEN = "gh" + "s_" + "a1B2c3D4" * 5
+_HEADER_TOKEN = "made-up-" + "0123456789"
+_SECRETS = (_AWS_KEY_ID, _GIT_URL_TOKEN, _HEADER_TOKEN)
+# 40 characters in the shape of a secret access key, from short pieces. The scanner
+# knows such a key by the name that stands in front of it.
+_AWS_SECRET_KEY = "wJalrXUt" + "nFEMI/K7" + "MDENG/bP" + "xRfiCYEX" + "AMPLEKEY"
+# The key behind its name, with something between the two that a repr escapes:
+# a quote (of a text that holds both kinds), a tab, a newline.
+_KEY_BEHIND_ITS_NAME = [
+    pytest.param(f"aws_secret_access_key='{_AWS_SECRET_KEY}' # \"prod\"", id="quoted"),
+    pytest.param(f"aws_secret_access_key\t{_AWS_SECRET_KEY}", id="after a tab"),
+    pytest.param(f"aws_secret_access_key:\n{_AWS_SECRET_KEY}", id="on the next line"),
+]
+
+
+def _assert_screened(recorded: str) -> None:
+    """``recorded`` holds none of ``_SECRETS``: both steps of the screening ran."""
+    for secret in _SECRETS:
+        assert secret not in recorded
+    # The marker of the output scanner, and the form the log redaction leaves.
+    assert "[REDACTED-AWS_KEY]" in recorded
+    assert "Authorization: token ***" in recorded
+
+
+class TestErrorResult:
+    """A result that the CLI marks as an error ends the run with status "error" and
+    an error text. That text becomes the task's error message: the platform
+    classifies the failure by it and quotes it in the reply to the requester."""
+
+    def test_error_subtype_carries_the_reason_the_cli_gave(self, monkeypatch):
+        # The error subtypes send no ``result``: their reason is in ``errors``.
+        run = _run_agent(
+            monkeypatch,
+            _result(
+                subtype="error_during_execution",
+                is_error=True,
+                errors=["queryParams builder failed: boom"],
+            ),
+        )
+
+        assert run.result.status == "error"
+        assert run.result.error == (
+            "Agent session error (subtype='error_during_execution'): "
+            "queryParams builder failed: boom"
+        )
+
+    def test_turn_limit_keeps_the_wrapper_the_classifier_reads(self, monkeypatch):
+        run = _run_agent(
+            monkeypatch,
+            _result(
+                subtype="error_max_turns",
+                is_error=True,
+                num_turns=31,
+                errors=["Reached maximum number of turns (30)"],
+            ),
+        )
+
+        # cdk/src/handlers/shared/error-classifier.ts keys on this wrapper, and
+        # pipeline._resolve_overall_task_status on the subtype in it.
+        assert run.result.error == "Agent session error (subtype='error_max_turns')"
+
+    def test_several_reasons_are_all_kept(self, monkeypatch):
+        run = _run_agent(
+            monkeypatch,
+            _result(subtype="error_during_execution", is_error=True, errors=["first", "second"]),
+        )
+
+        assert run.result.error.endswith("): first; second")
+
+    def test_error_subtype_without_a_reason_is_the_wrapper_alone(self, monkeypatch):
+        run = _run_agent(monkeypatch, _result(subtype="error_max_budget_usd", is_error=True))
+
+        assert run.result.error == "Agent session error (subtype='error_max_budget_usd')"
+
+    def test_failed_model_call_is_reported_with_its_result_text(self, monkeypatch):
+        # A model call that the provider refuses ends the run with subtype
+        # "success", ``is_error`` and the refusal as ``result``.
+        refusal = "API Error: 403 You don't have access to the model with the specified model ID."
+        run = _run_agent(monkeypatch, _result(is_error=True, result=f" {refusal}\n"))
+
+        assert run.result.status == "error"
+        assert run.result.error == refusal
+        assert run.result.result_text == ""
+
+    def test_reason_is_screened_before_it_is_recorded(self, monkeypatch, capfd):
+        # The reason is the CLI's own account of what failed and may quote a
+        # command or a URL. It is stored on the task record and posted to the
+        # requester, so it is screened like tool output and redacted like a log
+        # line.
+        run = _run_agent(
+            monkeypatch,
+            _result(
+                subtype="error_during_execution",
+                is_error=True,
+                errors=[
+                    f"git push https://x-access-token:{_GIT_URL_TOKEN}@github.com/o/r failed",
+                    f"denied for {_AWS_KEY_ID} with Authorization: token {_HEADER_TOKEN}",
+                ],
+            ),
+        )
+
+        assert run.result.error.startswith(
+            "Agent session error (subtype='error_during_execution'): git push https://"
+        )
+        _assert_screened(run.result.error)
+        _assert_screened(capfd.readouterr().out)
+
+
+def _assistant(*blocks: Any, answer: str | None) -> sdk.AssistantMessage:
+    """One message of the model answer ``answer``.
+
+    The CLI sends an answer as one message per content block (thinking, text,
+    each tool call), and every one of them carries the id of the answer.
+    """
+    return sdk.AssistantMessage(content=list(blocks), model="claude-opus-5-5", message_id=answer)
+
+
+def _thinking(text: str) -> sdk.ThinkingBlock:
+    return sdk.ThinkingBlock(thinking=text, signature="sig")
+
+
+def _bash(tool_use_id: str, command: str) -> sdk.ToolUseBlock:
+    return sdk.ToolUseBlock(id=tool_use_id, name="Bash", input={"command": command})
+
+
+def _tool_result(tool_use_id: str, content: Any, is_error: bool = False) -> sdk.UserMessage:
+    """What the CLI sends when a tool call has ended: a user message with its result."""
+    block = sdk.ToolResultBlock(tool_use_id=tool_use_id, content=content, is_error=is_error)
+    return sdk.UserMessage(content=[block])
+
+
+def _turns_of(write: MagicMock) -> list[int]:
+    """The ``turn`` of every event written through one progress-writer method."""
+    return [call.kwargs["turn"] for call in write.call_args_list]
+
+
+class TestTurnCount:
+    """A turn is one answer of the model, which is what ``max_turns`` limits. The
+    runner numbers its events by it. The CLI's ``num_turns`` is not this number:
+    it grows with every tool result, so an answer that calls two tools adds two."""
+
+    def test_messages_of_one_answer_are_one_turn(self, monkeypatch):
+        trajectory = MagicMock()
+        run = _run_agent(
+            monkeypatch,
+            _assistant(_thinking("Look at the tests first."), answer="msg_1"),
+            _assistant(_bash("call_1", "npm test"), answer="msg_1"),
+            _tool_result("call_1", "12 passing"),
+            _assistant(sdk.TextBlock(text="All green."), answer="msg_2"),
+            _result(num_turns=2),
+            trajectory=trajectory,
+        )
+
+        assert run.result.turns == 2
+        assert run.result.num_turns == 2
+        # One event per message, numbered by the answer it belongs to.
+        assert _turns_of(run.progress.write_agent_turn) == [1, 1, 2]
+        assert _turns_of(run.progress.write_agent_tool_call) == [1]
+        assert _turns_of(run.progress.write_agent_tool_result) == [1]
+        assert _turns_of(trajectory.write_turn) == [1, 1, 2]
+
+    def test_result_between_two_calls_of_one_answer_starts_no_turn(self, monkeypatch):
+        # The CLI runs a tool while the answer that asked for it is still
+        # arriving, so the result of the first call can precede the second call.
+        run = _run_agent(
+            monkeypatch,
+            _assistant(_bash("call_1", "ls src"), answer="msg_1"),
+            _tool_result("call_1", "a.py"),
+            _assistant(_bash("call_2", "ls tests"), answer="msg_1"),
+            _tool_result("call_2", "test_a.py"),
+            _assistant(sdk.TextBlock(text="Two files."), answer="msg_2"),
+            _result(num_turns=3),
+        )
+
+        assert run.result.turns == 2
+        assert _turns_of(run.progress.write_agent_turn) == [1, 1, 2]
+        assert _turns_of(run.progress.write_agent_tool_result) == [1, 1]
+
+    def test_cost_update_is_numbered_like_the_events_around_it(self, monkeypatch):
+        run = _run_agent(
+            monkeypatch,
+            _assistant(_bash("call_1", "ls src"), answer="msg_1"),
+            _tool_result("call_1", "a.py"),
+            _assistant(_bash("call_2", "ls tests"), answer="msg_1"),
+            _tool_result("call_2", "test_a.py"),
+            _assistant(sdk.TextBlock(text="Two files."), answer="msg_2"),
+            _result(num_turns=3),
+        )
+
+        assert _turns_of(run.progress.write_agent_cost_update) == [2]
+        assert run.result.num_turns == 3
+
+    def test_run_without_a_result_reports_the_turns_it_saw(self, monkeypatch):
+        # No result message (the stream broke off): the task record then takes
+        # its turn counts from this number, and clamps it to max_turns.
+        run = _run_agent(
+            monkeypatch,
+            _assistant(_thinking("Look at the tests first."), answer="msg_1"),
+            _assistant(_bash("call_1", "npm test"), answer="msg_1"),
+            _tool_result("call_1", "12 passing"),
+            _assistant(sdk.TextBlock(text="All green."), answer="msg_2"),
+        )
+
+        assert run.result.status == "unknown"
+        assert run.result.num_turns == 0
+        assert run.result.turns == 2
+
+    def test_message_without_an_answer_id_is_a_turn_of_its_own(self, monkeypatch):
+        run = _run_agent(
+            monkeypatch,
+            _assistant(sdk.TextBlock(text="One."), answer=None),
+            _assistant(sdk.TextBlock(text="Two."), answer=None),
+            _result(num_turns=2),
+        )
+
+        assert run.result.turns == 2
+
+
+class TestClarificationCallIsRecorded:
+    """The agent asks its question by calling ``request_clarification``. The runner
+    records the call, and the pipeline holds the task for whatever is recorded."""
+
+    @staticmethod
+    def _recorded(monkeypatch, tool_input: dict) -> str:
+        call = sdk.ToolUseBlock(id="call_1", name=CLARIFICATION_TOOL_NAME, input=tool_input)
+        run = _run_agent(monkeypatch, _assistant(call, answer="msg_1"), _result())
+        return run.result.clarification_question
+
+    def test_question_is_recorded_without_the_space_around_it(self, monkeypatch):
+        recorded = self._recorded(monkeypatch, {"question": " Which page is slow? "})
+
+        assert recorded == "Which page is slow?"
+
+    @pytest.mark.parametrize(
+        "tool_input",
+        [{"question": ""}, {"question": "  "}, {}],
+        ids=["empty", "blank", "missing"],
+    )
+    def test_call_without_a_question_is_recorded_all_the_same(self, monkeypatch, tool_input):
+        # Not as the empty string, which is what a run without the call leaves.
+        recorded = self._recorded(monkeypatch, tool_input)
+
+        assert recorded
+        assert recorded.strip() == ""
+
+
+def _trace(trajectory: _TrajectoryWriter) -> list[dict]:
+    """The events of the trace artifact, as ``bgagent trace download`` prints them."""
+    artifact = trajectory.dump_gzipped_jsonl()
+    assert artifact is not None
+    _header, *events = [json.loads(line) for line in gzip.decompress(artifact).splitlines()]
+    return events
+
+
+class TestToolResultsAreRecorded:
+    """The result of a tool call reaches the runner in a user message, after the
+    message of the model that asked for it. It is written to the log, to the
+    task's events and to the trajectory (the CloudWatch stream and the ``--trace``
+    artifact)."""
+
+    def test_trace_holds_what_the_tool_returned(self, monkeypatch):
+        trajectory = _TrajectoryWriter("t-runner-1", accumulate=True)
+        _run_agent(
+            monkeypatch,
+            _assistant(_bash("call_1", "npm test"), answer="msg_1"),
+            _tool_result("call_1", "12 passing"),
+            _assistant(sdk.TextBlock(text="All green."), answer="msg_2"),
+            _result(num_turns=2),
+            trajectory=trajectory,
+        )
+
+        events = _trace(trajectory)
+        assert [event["event"] for event in events] == [
+            "TRAJECTORY_TURN",
+            "TRAJECTORY_TOOL_RESULT",
+            "TRAJECTORY_TURN",
+            "TRAJECTORY_RESULT",
+        ]
+        assert events[0]["tool_calls"] == [{"name": "Bash", "input": {"command": "npm test"}}]
+        assert events[1] == {
+            "event": "TRAJECTORY_TOOL_RESULT",
+            "task_id": "t-runner-1",
+            "turn": 1,
+            "tool_name": "Bash",
+            "is_error": False,
+            "content": "12 passing",
+        }
+
+    def test_failed_call_is_recorded_as_an_error(self, monkeypatch):
+        # A call that a hook denied or a command that failed: the CLI marks the
+        # result, and its content can be a list of blocks.
+        trajectory = _TrajectoryWriter("t-runner-1", accumulate=True)
+        run = _run_agent(
+            monkeypatch,
+            _assistant(_bash("call_1", "git push --force"), answer="msg_1"),
+            _tool_result("call_1", [{"type": "text", "text": "denied by policy"}], is_error=True),
+            _result(),
+            trajectory=trajectory,
+        )
+
+        recorded = _trace(trajectory)[1]
+        assert recorded["is_error"] is True
+        assert recorded["content"] == "[{'type': 'text', 'text': 'denied by policy'}]"
+        run.progress.write_agent_tool_result.assert_called_once_with(
+            tool_name="Bash",
+            is_error=True,
+            content="[{'type': 'text', 'text': 'denied by policy'}]",
+            turn=1,
+        )
+
+    @pytest.mark.parametrize("text", _KEY_BEHIND_ITS_NAME)
+    def test_credentials_in_a_list_of_blocks_are_replaced_as_in_a_string(
+        self, monkeypatch, capfd, text
+    ):
+        # A result that is a list of content blocks is recorded as its repr, and a
+        # repr escapes quotes, tabs and newlines: the strings are screened first.
+        recorded = {}
+        for shape, content in (("string", text), ("list", [{"type": "text", "text": text}])):
+            trajectory = _TrajectoryWriter("t-runner-1", accumulate=True)
+            run = _run_agent(
+                monkeypatch,
+                _assistant(_bash("call_1", "cat config"), answer="msg_1"),
+                _tool_result("call_1", content),
+                _result(),
+                trajectory=trajectory,
+            )
+            recorded[shape] = (
+                _trace(trajectory)[1]["content"]
+                + run.progress.write_agent_tool_result.call_args.kwargs["content"]
+                + capfd.readouterr().out
+            )
+
+        assert _AWS_SECRET_KEY not in recorded["string"]
+        assert _AWS_SECRET_KEY not in recorded["list"]
+
+    def test_long_output_is_cut_in_the_trace(self, monkeypatch):
+        trajectory = _TrajectoryWriter("t-runner-1", accumulate=True)
+        _run_agent(
+            monkeypatch,
+            _assistant(_bash("call_1", "cat big.log"), answer="msg_1"),
+            _tool_result("call_1", "x" * 5000),
+            _result(),
+            trajectory=trajectory,
+        )
+
+        assert _trace(trajectory)[1]["content"] == "x" * 2000 + "... [truncated, 5000 chars total]"
+
+    def test_credentials_in_a_result_are_replaced_before_it_is_recorded(self, monkeypatch, capfd):
+        # The PostToolUse hook screens what a tool returns, but not every result
+        # passes it (a failed command does not) and the CLI does not take every
+        # rewrite. What the runner records is screened here, whatever came before.
+        output = (
+            f"remote: https://x-access-token:{_GIT_URL_TOKEN}@github.com/o/r\n"
+            f"AWS_ACCESS_KEY_ID={_AWS_KEY_ID}\n"
+            f"curl -H 'Authorization: token {_HEADER_TOKEN}' https://api.example.com"
+        )
+        trajectory = _TrajectoryWriter("t-runner-1", accumulate=True)
+        run = _run_agent(
+            monkeypatch,
+            _assistant(_bash("call_1", "git remote -v && env"), answer="msg_1"),
+            _tool_result("call_1", output, is_error=True),
+            _result(),
+            trajectory=trajectory,
+        )
+
+        in_trace = _trace(trajectory)[1]["content"]
+        in_event = run.progress.write_agent_tool_result.call_args.kwargs["content"]
+        assert in_trace.startswith("remote: https://")
+        _assert_screened(in_trace)
+        assert in_event == in_trace
+        _assert_screened(capfd.readouterr().out)
+
+
+class TestEventsOfTheRunAreScreened:
+    """What the model thinks, says and hands to a tool is written to the task's
+    events, and so is the text of an exception that ends the session. The events
+    are read outside the session (``bgagent watch``, the web console, a Slack
+    notice of an error), so the runner screens each text before the progress
+    writer cuts it to a preview, as it screens the result of a tool call."""
+
+    _TEXT = (
+        f"git push https://x-access-token:{_GIT_URL_TOKEN}@github.com/o/r "
+        f"with AWS_ACCESS_KEY_ID={_AWS_KEY_ID} "
+        f"and -H 'Authorization: token {_HEADER_TOKEN}'"
+    )
+
+    @staticmethod
+    def _recorded_input(monkeypatch, call: sdk.ToolUseBlock) -> str:
+        """The text that the event of ``call`` holds of its input."""
+        run = _run_agent(monkeypatch, _assistant(call, answer="msg_1"), _result())
+        return run.progress.write_agent_tool_call.call_args.kwargs["tool_input"]
+
+    def test_credentials_in_thinking_and_text_are_replaced(self, monkeypatch):
+        run = _run_agent(
+            monkeypatch,
+            _assistant(
+                _thinking(f"Plan: {self._TEXT}"),
+                sdk.TextBlock(text=f"Running {self._TEXT}"),
+                answer="msg_1",
+            ),
+            _result(),
+        )
+
+        recorded = run.progress.write_agent_turn.call_args.kwargs
+        assert recorded["thinking"].startswith("Plan: git push https://")
+        _assert_screened(recorded["thinking"])
+        assert recorded["text"].startswith("Running git push https://")
+        _assert_screened(recorded["text"])
+
+    def test_credentials_in_a_tool_input_are_replaced(self, monkeypatch):
+        recorded = self._recorded_input(monkeypatch, _bash("call_1", self._TEXT))
+
+        assert recorded.startswith("{'command': ")
+        _assert_screened(recorded)
+
+    @pytest.mark.parametrize("command", _KEY_BEHIND_ITS_NAME)
+    def test_strings_of_a_tool_input_are_screened_before_its_repr(self, monkeypatch, command):
+        recorded = self._recorded_input(monkeypatch, _bash("call_1", command))
+
+        assert _AWS_SECRET_KEY not in recorded
+
+    def test_secret_under_a_key_of_a_tool_input_is_replaced(self, monkeypatch):
+        # Name and value are two strings of the input: only the repr holds the pair.
+        call = sdk.ToolUseBlock(
+            id="call_1",
+            name="mcp__vault__put",
+            input={"aws_secret_access_key": _AWS_SECRET_KEY},
+        )
+
+        assert _AWS_SECRET_KEY not in self._recorded_input(monkeypatch, call)
+
+    def test_arguments_after_a_replaced_value_stay_readable(self, monkeypatch):
+        # The web console reads the arguments back from the repr. What is replaced must leave the
+        # quote and the comma that close one. The quote that closes the header goes with the token.
+        command = f'curl https://api.example.com -H "Authorization: token {_HEADER_TOKEN}"'
+        call = sdk.ToolUseBlock(
+            id="call_1", name="Bash", input={"command": command, "description": "List the items"}
+        )
+
+        assert self._recorded_input(monkeypatch, call) == (
+            "{'command': 'curl https://api.example.com -H \"Authorization: token ***', "
+            "'description': 'List the items'}"
+        )
+
+    def test_input_without_a_credential_is_recorded_as_its_repr(self, monkeypatch):
+        # The form the web console reads the fields of a call from.
+        run = _run_agent(
+            monkeypatch, _assistant(_bash("call_1", "npm test"), answer="msg_1"), _result()
+        )
+
+        run.progress.write_agent_tool_call.assert_called_once_with(
+            tool_name="Bash", tool_input="{'command': 'npm test'}", turn=1
+        )
+
+    def test_credentials_in_the_text_of_a_session_error_are_replaced(self, monkeypatch):
+        run = _run_agent(monkeypatch, RuntimeError(self._TEXT))
+
+        assert run.result.status == "error"
+        recorded = run.progress.write_agent_error.call_args.kwargs
+        assert recorded["error_type"] == "RuntimeError"
+        assert recorded["message"].startswith("git push https://")
+        _assert_screened(recorded["message"])
+        # The same text is the task's error message, which the failure notice quotes.
+        assert run.result.error.startswith("Claude session failed: git push https://")
+        _assert_screened(run.result.error)

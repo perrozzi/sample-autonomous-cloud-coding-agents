@@ -58,6 +58,7 @@ process.env.LINEAR_WEBHOOK_PROCESSOR_FUNCTION_NAME = 'linear-processor';
 
 import { handler } from '../../src/handlers/linear-webhook';
 import { invalidateLinearSecretCache } from '../../src/handlers/shared/linear-verify';
+import { logger } from '../../src/handlers/shared/logger';
 
 const WEBHOOK_SECRET = 'test-linear-webhook-secret';
 
@@ -110,6 +111,12 @@ describe('linear-webhook handler', () => {
     expect(result.statusCode).toBe(400);
   });
 
+  test('400s on a body of null, which parses but is not an envelope', async () => {
+    const result = await handler(makeEvent('null', 'deadbeef'));
+    expect(result.statusCode).toBe(400);
+    expect(lambdaSend).not.toHaveBeenCalled();
+  });
+
   test('401s when Linear-Signature header is missing', async () => {
     const body = issueCreatePayload();
     const result = await handler(makeEvent(body));
@@ -138,18 +145,74 @@ describe('linear-webhook handler', () => {
     expect(lambdaSend).not.toHaveBeenCalled();
   });
 
-  test('ignores non-Issue event types with 200', async () => {
+  test('ignores unrecognized event types with 200 (e.g. Reaction)', async () => {
     const body = JSON.stringify({
       action: 'create',
-      type: 'Comment',
+      type: 'Reaction',
       webhookTimestamp: Date.now(),
       webhookId: 'wh-2',
-      data: { id: 'cmt-1' },
+      data: { id: 'rx-1' },
     });
     const result = await handler(makeEvent(body, sign(body)));
     expect(result.statusCode).toBe(200);
     expect(ddbSend).not.toHaveBeenCalled();
     expect(lambdaSend).not.toHaveBeenCalled();
+  });
+
+  test('acks agent-mode webhooks (AppUserNotification) with 200 and never forwards them', async () => {
+    // Fingerprint of an OAuth app configured as a Linear AGENT (agent/app
+    // events on). ABCA is a plain-comment integration — it must ack (so Linear
+    // stops retrying) but never forward, and it logs a WARN so an operator can
+    // spot "this workspace's app is in agent mode" (which breaks comment-thread
+    // UX). Here we assert the ack + non-forward; the WARN copy is covered by
+    // the source comment / docs, not a log-spy assertion (matches this suite).
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    for (const type of ['AppUserNotification', 'AgentSession', 'AgentSessionEvent', 'AgentActivity']) {
+      warnSpy.mockClear();
+      const body = JSON.stringify({
+        action: 'create',
+        type,
+        webhookTimestamp: Date.now(),
+        webhookId: `wh-agent-${type}`,
+        organizationId: 'org-agentmode',
+        data: { id: `evt-${type}` },
+      });
+      const result = await handler(makeEvent(body, sign(body)));
+      expect(result.statusCode).toBe(200);
+      expect(lambdaSend).not.toHaveBeenCalled(); // never forwarded to the processor
+      expect(warnSpy).toHaveBeenCalledTimes(1); // surfaced loudly, not a silent INFO ignore
+    }
+    warnSpy.mockRestore();
+  });
+
+  test('forwards a Comment:create event to the processor (the @bgagent comment trigger)', async () => {
+    const body = JSON.stringify({
+      action: 'create',
+      type: 'Comment',
+      webhookTimestamp: Date.now(),
+      webhookId: 'wh-2c',
+      organizationId: 'org-1',
+      data: { id: 'cmt-1', body: '@bgagent fix it', issueId: 'iss-9' },
+    });
+    ddbSend.mockResolvedValueOnce({}); // dedup Put succeeds
+    lambdaSend.mockResolvedValueOnce({});
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(200);
+    expect(ddbSend).toHaveBeenCalled(); // deduped
+    expect(lambdaSend).toHaveBeenCalled(); // forwarded to processor
+  });
+
+  test('ignores a non-create Comment event (edited/removed) with 200', async () => {
+    const body = JSON.stringify({
+      action: 'update',
+      type: 'Comment',
+      webhookTimestamp: Date.now(),
+      webhookId: 'wh-2u',
+      data: { id: 'cmt-2', body: '@bgagent edited', issueId: 'iss-9' },
+    });
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(200);
+    expect(lambdaSend).not.toHaveBeenCalled(); // not forwarded
   });
 
   test('400s when data.id is missing on an Issue event', async () => {
@@ -265,5 +328,85 @@ describe('linear-webhook handler', () => {
     const body = 'not-json-{';
     const result = await handler(makeEvent(body, sign(body)));
     expect(result.statusCode).toBe(400);
+  });
+});
+
+describe('linear-webhook handler — agent-session channel (ADR-018 Phase 2)', () => {
+  function sessionPayload(overrides: Record<string, unknown> = {}): string {
+    return JSON.stringify({
+      action: 'created',
+      type: 'AgentSessionEvent',
+      webhookTimestamp: Date.now(),
+      webhookId: 'wh-1',
+      organizationId: 'org-1',
+      agentSession: { id: 'session-1', issueId: 'issue-1' },
+      ...overrides,
+    });
+  }
+
+  beforeEach(() => {
+    ddbSend.mockReset();
+    lambdaSend.mockReset();
+    smSend.mockReset();
+    invalidateLinearSecretCache(process.env.LINEAR_WEBHOOK_SECRET_ARN!);
+    smSend.mockResolvedValue({ SecretString: WEBHOOK_SECRET });
+    ddbSend.mockResolvedValue({});
+    lambdaSend.mockResolvedValue({});
+  });
+  afterEach(() => {
+    delete process.env.LINEAR_AGENT_SESSIONS_ENABLED;
+  });
+
+  test('flag off: AgentSessionEvent is acked and never forwarded', async () => {
+    const body = sessionPayload();
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(200);
+    expect(lambdaSend).not.toHaveBeenCalled();
+  });
+
+  test.each(['created', 'prompted'])('flag on: %s is deduped on the session id and forwarded verbatim', async (action) => {
+    process.env.LINEAR_AGENT_SESSIONS_ENABLED = 'true';
+    const body = sessionPayload({ action });
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(200);
+    const put = ddbSend.mock.calls.find((c) => c[0]._type === 'Put')![0];
+    expect(put.input.Item.dedup_key).toMatch(new RegExp(`^session-1#${action}#\\d+$`));
+    const invoked = JSON.parse(new TextDecoder().decode(lambdaSend.mock.calls[0][0].input.Payload));
+    expect(invoked.raw_body).toBe(body);
+  });
+
+  test('flag on: an unhandled session action is acked without dispatch', async () => {
+    process.env.LINEAR_AGENT_SESSIONS_ENABLED = 'true';
+    const body = sessionPayload({ action: 'updated' });
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(200);
+    expect(lambdaSend).not.toHaveBeenCalled();
+  });
+
+  test('flag on: a session delivery without agentSession.id is a 400', async () => {
+    process.env.LINEAR_AGENT_SESSIONS_ENABLED = 'true';
+    const body = sessionPayload({ agentSession: {} });
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(400);
+    expect(lambdaSend).not.toHaveBeenCalled();
+  });
+
+  test('flag on: other agent-mode types are still ignored', async () => {
+    process.env.LINEAR_AGENT_SESSIONS_ENABLED = 'true';
+    const warnSpy = jest.spyOn(logger, 'warn');
+    const body = sessionPayload({ type: 'AppUserNotification' });
+    const result = await handler(makeEvent(body, sign(body)));
+    expect(result.statusCode).toBe(200);
+    expect(lambdaSend).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('agent-mode'), expect.anything());
+    warnSpy.mockRestore();
+  });
+
+  test('flag on: still verifies the signature before anything else', async () => {
+    process.env.LINEAR_AGENT_SESSIONS_ENABLED = 'true';
+    const body = sessionPayload();
+    const result = await handler(makeEvent(body, 'deadbeef'));
+    expect(result.statusCode).toBe(401);
+    expect(lambdaSend).not.toHaveBeenCalled();
   });
 });

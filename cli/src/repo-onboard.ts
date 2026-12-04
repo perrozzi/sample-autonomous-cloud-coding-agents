@@ -18,7 +18,13 @@
  */
 
 import { PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { assertComputeSubstrateDeployed, defaultComputeType, type ComputeDeployment } from './compute-substrate';
 import { documentClient } from './dynamo-clients';
+import { CliError } from './errors';
+import {
+  LambdaMicrovmProbeClientFactory,
+  requireLambdaMicrovmAvailability,
+} from './lambda-microvm-availability';
 import {
   assertRepoFormat,
   loadRepoConfig,
@@ -31,7 +37,8 @@ import {
 export const REMOVED_REPO_TTL_DAYS = 30;
 
 export interface OnboardRepoOptions {
-  readonly computeType?: 'agentcore' | 'ecs';
+  readonly deployment?: ComputeDeployment;
+  readonly computeType?: 'agentcore' | 'ecs' | 'lambda-microvm';
   readonly runtimeArn?: string;
   readonly modelId?: string;
   readonly maxTurns?: number;
@@ -39,12 +46,19 @@ export interface OnboardRepoOptions {
   readonly pollIntervalMs?: number;
 }
 
+export interface OnboardRepoDependencies {
+  /** Override for deterministic/offline tests; production uses the regional AWS client. */
+  readonly lambdaMicrovmClientFactory?: LambdaMicrovmProbeClientFactory;
+}
+
 /** Register or re-activate a repository in RepoTable (operator path). */
+// eslint-disable-next-line complexity -- predates the ceiling (44, down from 45 when it landed); must not grow
 export async function onboardRepo(
   region: string,
   tableName: string,
   repo: string,
   options: OnboardRepoOptions = {},
+  dependencies: OnboardRepoDependencies = {},
 ): Promise<RepoConfigRow> {
   assertRepoFormat(repo);
   const now = new Date().toISOString();
@@ -61,6 +75,18 @@ export async function onboardRepo(
       throw err;
     }
     existing = undefined;
+  }
+
+  const effectiveComputeType = options.computeType ?? existing?.compute_type
+    ?? (options.deployment ? defaultComputeType(options.deployment) : 'agentcore');
+  if (options.deployment) {
+    assertComputeSubstrateDeployed({ ...options.deployment, computeType: effectiveComputeType });
+  }
+  if (options.runtimeArn && effectiveComputeType !== 'agentcore') {
+    throw new CliError('--runtime-arn applies only to the agentcore backend');
+  }
+  if (effectiveComputeType === 'lambda-microvm') {
+    await requireLambdaMicrovmAvailability(region, dependencies.lambdaMicrovmClientFactory);
   }
 
   const item: Record<string, unknown> = {
@@ -95,10 +121,9 @@ export async function onboardRepo(
   }
   if (existing?.egress_allowlist?.length) item.egress_allowlist = existing.egress_allowlist;
   if (existing?.cedar_policies?.length) item.cedar_policies = existing.cedar_policies;
-  if (existing?.approval_gate_cap !== undefined) {
-    item.approval_gate_cap = existing.approval_gate_cap;
+  for (const key of ['approval_gate_cap', 'max_budget_usd', 'memory_token_budget'] as const) {
+    if (existing?.[key] !== undefined) item[key] = existing[key];
   }
-  if (existing?.max_budget_usd !== undefined) item.max_budget_usd = existing.max_budget_usd;
 
   await ddb.send(new PutCommand({
     TableName: tableName,

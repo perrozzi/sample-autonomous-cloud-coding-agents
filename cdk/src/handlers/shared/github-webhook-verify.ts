@@ -21,8 +21,9 @@ import * as crypto from 'crypto';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { isUsableHmacSecret } from './hmac-secret';
 import { logger } from './logger';
+import { makeClient } from './ua';
 
-const sm = new SecretsManagerClient({});
+const sm = makeClient(SecretsManagerClient);
 
 /**
  * In-memory secret cache (5-minute TTL). Same pattern as `linear-verify.ts`
@@ -72,7 +73,7 @@ export async function getGitHubWebhookSecret(secretId: string, forceRefresh = fa
     if (errorName === 'ResourceNotFoundException') {
       logger.error('GitHub webhook secret not found', { secret_id: secretId });
       secretCache.delete(secretId);
-      return null; // nosemgrep: ts-silent-success-masking -- missing webhook secret means "cannot verify"; ResourceNotFound is an expected config state
+      return null; // missing webhook secret means "cannot verify"; ResourceNotFound is an expected config state
     }
     logger.error('Failed to fetch GitHub webhook secret', {
       secret_id: secretId,

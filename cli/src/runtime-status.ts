@@ -21,13 +21,19 @@ import {
   BedrockAgentCoreControlClient,
   GetAgentRuntimeCommand,
 } from '@aws-sdk/client-bedrock-agentcore-control';
-import { PLATFORM_REPO_DEFAULTS } from './repo-display';
+import {
+  describeComputeDeployment,
+  resolveRepositoryCompute,
+  type ComputeDeployment,
+  type ComputeDeploymentStatus,
+  type RepositoryComputeBinding,
+} from './compute-substrate';
 import { listRepoConfigs, RepoConfigRow } from './repo-lookup';
+import { makeClient } from './ua';
 
-export interface BlueprintRuntimeBinding {
+interface BlueprintRuntimeBinding extends RepositoryComputeBinding {
   readonly repo: string;
   readonly status: RepoConfigRow['status'];
-  readonly compute_type: string;
   readonly runtime_arn?: string;
   readonly runtime_arn_source: 'blueprint' | 'platform';
 }
@@ -44,7 +50,7 @@ interface RuntimeProbeBase {
  * carries the GetAgentRuntime response, an `'error'` probe carries only the
  * failure message.
  */
-export type RuntimeProbeResult =
+type RuntimeProbeResult =
   | (RuntimeProbeBase & {
     readonly probe_status: 'ok';
     readonly agent_runtime_id?: string;
@@ -58,17 +64,25 @@ export type RuntimeProbeResult =
     readonly error: string;
   });
 
-export interface EcsSubstrateSummary {
+interface EcsSubstrateSummary {
   readonly compute_type: 'ecs';
   readonly used_by_repos: readonly string[];
   readonly note: string;
 }
 
+interface LambdaMicrovmSubstrateSummary {
+  readonly compute_type: 'lambda-microvm';
+  readonly used_by_repos: readonly string[];
+  readonly note: string;
+}
+
 export interface RuntimeStatusReport {
+  readonly compute_deployment: ComputeDeploymentStatus;
   readonly platform_default_runtime_arn: string | null;
   readonly blueprints: readonly BlueprintRuntimeBinding[];
   readonly agentcore_runtimes: readonly RuntimeProbeResult[];
   readonly ecs_substrates: readonly EcsSubstrateSummary[];
+  readonly lambda_microvm_substrates: readonly LambdaMicrovmSubstrateSummary[];
 }
 
 /** Parse ``agentRuntimeId`` (and optional version) from an AgentCore runtime ARN. */
@@ -87,15 +101,18 @@ export function parseAgentRuntimeArn(runtimeArn: string): { agentRuntimeId: stri
 function bindingForRepo(
   config: RepoConfigRow,
   platformRuntimeArn: string | null,
+  deployment: ComputeDeployment,
 ): BlueprintRuntimeBinding {
-  const computeType = config.compute_type ?? PLATFORM_REPO_DEFAULTS.compute_type;
+  const compute = resolveRepositoryCompute(deployment, config.compute_type);
   const hasBlueprintRuntime = config.runtime_arn !== undefined;
-  const runtimeArn = hasBlueprintRuntime ? config.runtime_arn : platformRuntimeArn ?? undefined;
+  const runtimeArn = compute.compute_available && compute.compute_type === 'agentcore'
+    ? hasBlueprintRuntime ? config.runtime_arn : platformRuntimeArn ?? undefined
+    : undefined;
 
   return {
     repo: config.repo,
     status: config.status,
-    compute_type: computeType,
+    ...compute,
     runtime_arn: runtimeArn,
     runtime_arn_source: hasBlueprintRuntime ? 'blueprint' : 'platform',
   };
@@ -108,7 +125,7 @@ async function probeAgentCoreRuntime(
 ): Promise<RuntimeProbeResult> {
   try {
     const { agentRuntimeId, agentRuntimeVersion } = parseAgentRuntimeArn(runtimeArn);
-    const client = new BedrockAgentCoreControlClient({ region });
+    const client = makeClient(BedrockAgentCoreControlClient, { region });
     const response = await client.send(new GetAgentRuntimeCommand({
       agentRuntimeId,
       agentRuntimeVersion,
@@ -143,22 +160,28 @@ export async function buildRuntimeStatusReport(
   region: string,
   repoTableName: string,
   platformRuntimeArn: string | null,
-  options: { readonly repo?: string } = {},
+  options: { readonly repo?: string; readonly deployment: ComputeDeployment },
 ): Promise<RuntimeStatusReport> {
+  const computeDeployment = describeComputeDeployment(options.deployment);
   let repos = await listRepoConfigs(region, repoTableName);
   if (options.repo) {
     repos = repos.filter((r) => r.repo === options.repo);
   }
 
-  const blueprints = repos.map((r) => bindingForRepo(r, platformRuntimeArn));
+  const blueprints = repos.map((r) => bindingForRepo(r, platformRuntimeArn, options.deployment));
 
   const agentcoreMap = new Map<string, string[]>();
   const ecsRepos: string[] = [];
+  const lambdaMicrovmRepos: string[] = [];
 
   for (const binding of blueprints) {
-    if (binding.status !== 'active') continue;
+    if (binding.status !== 'active' || !binding.compute_available) continue;
     if (binding.compute_type === 'ecs') {
       ecsRepos.push(binding.repo);
+      continue;
+    }
+    if (binding.compute_type === 'lambda-microvm') {
+      lambdaMicrovmRepos.push(binding.repo);
       continue;
     }
     if (binding.runtime_arn) {
@@ -182,10 +205,21 @@ export async function buildRuntimeStatusReport(
     }]
     : [];
 
+  const lambda_microvm_substrates: LambdaMicrovmSubstrateSummary[] = lambdaMicrovmRepos.length > 0
+    ? [{
+      compute_type: 'lambda-microvm',
+      used_by_repos: lambdaMicrovmRepos,
+      note: 'Lambda MicroVM sessions use platform-managed images and per-session MicroVMs. '
+        + 'Per-blueprint runtime_arn overrides do not apply to Lambda MicroVM compute.',
+    }]
+    : [];
+
   return {
+    compute_deployment: computeDeployment,
     platform_default_runtime_arn: platformRuntimeArn,
     blueprints,
     agentcore_runtimes,
     ecs_substrates,
+    lambda_microvm_substrates,
   };
 }

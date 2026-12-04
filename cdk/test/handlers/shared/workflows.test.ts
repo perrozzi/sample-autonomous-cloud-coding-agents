@@ -20,7 +20,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
+import { BEDROCK_GEO_REGIONS, DEFAULT_BEDROCK_MODEL_IDS } from '../../../src/constructs/bedrock-models';
 import {
+  CODING_WORKFLOW_ID,
   DEFAULT_WORKFLOW_ID,
   WORKFLOW_MODEL_ALLOWLIST,
   disallowedWorkflowModel,
@@ -72,10 +74,19 @@ describe('resolveWorkflowRef', () => {
     expect(resolveWorkflowRefError(undefined)).toBeNull();
   });
 
-  test('falls back to the platform default when ref is absent', () => {
+  test('falls back to the repo-less platform default when ref is absent', () => {
     expect(resolveWorkflowRef(undefined)).toEqual({ id: DEFAULT_WORKFLOW_ID, version: '1.0.0' });
     expect(resolveWorkflowRef(null)).toEqual({ id: DEFAULT_WORKFLOW_ID, version: '1.0.0' });
     expect(resolveWorkflowRef('')).toEqual({ id: DEFAULT_WORKFLOW_ID, version: '1.0.0' });
+  });
+
+  test('CODING_WORKFLOW_ID resolves to the disciplined coding workflow', () => {
+    // The channel processors pin this at the call site for a repo-bound task
+    // (the "repo task ⇒ coding workflow" decision lives per-channel, not in the
+    // resolver default). Assert the constant points at a real, repo-bound,
+    // non-read-only workflow so a descriptor rename can't silently mispoint it.
+    const resolved = resolveWorkflowRef(CODING_WORKFLOW_ID);
+    expect(resolved).toEqual({ id: 'coding/new-task-v1', version: '1.0.0' });
   });
 
   test('returns null for an unknown but well-formed ref', () => {
@@ -140,6 +151,30 @@ describe('CDK descriptors stay in sync with agent/workflows/**', () => {
     return out;
   })();
 
+  // The reverse direction. The check above walks YAML → descriptor, so a
+  // descriptor with no workflow file is invisible to it. That orphan is worse
+  // than a missing descriptor: DESCRIPTORS is the live admission table, so a
+  // submitted ref resolves, the caller gets a 201, and the agent then dies when
+  // load_workflow can't find the file — an accepted task that cannot run.
+  test('every CDK descriptor has a shipped workflow file (no orphan admissions)', () => {
+    const shippedIds = new Set(yamlFiles.map((file) => {
+      const doc = yaml.load(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+      return doc.id as string;
+    }));
+    // DESCRIPTORS is intentionally not exported (it is internal to the resolver),
+    // so read the ids off the source the same way this file already cross-checks
+    // the agent's own constants.
+    const workflowsTs = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/handlers/shared/workflows.ts'), 'utf8',
+    );
+    const table = workflowsTs.slice(workflowsTs.indexOf('const DESCRIPTORS'));
+    const declaredIds = [...table.matchAll(/^\s{4}id: '([^']+)',$/gm)].map((m) => m[1]);
+    expect(declaredIds.length).toBeGreaterThan(0);
+
+    const orphans = declaredIds.filter((id) => !shippedIds.has(id));
+    expect(orphans).toEqual([]);
+  });
+
   test('every shipped workflow file has a matching CDK descriptor', () => {
     expect(yamlFiles.length).toBeGreaterThan(0);
     for (const file of yamlFiles) {
@@ -194,7 +229,9 @@ describe('CDK descriptors stay in sync with agent/workflows/**', () => {
     const configPy = fs.readFileSync(
       path.resolve(__dirname, '../../../../agent/src/config.py'), 'utf8',
     );
-    const match = configPy.match(/_KNOWN_WRITEABLE_WORKFLOW_IDS\s*=\s*frozenset\(\(([^)]*)\)\)/s);
+    // Tolerate ruff's formatting of the frozenset: it may render single-line
+    // ``frozenset(("a", "b"))`` or multi-line with whitespace between the parens.
+    const match = configPy.match(/_KNOWN_WRITEABLE_WORKFLOW_IDS\s*=\s*frozenset\(\s*\(([^)]*)\)\s*\)/s);
     expect(match).not.toBeNull();
     const agentWriteable = new Set(
       [...match![1].matchAll(/"([^"]+)"/g)].map(m => m[1]),
@@ -267,5 +304,52 @@ describe('disallowedWorkflowModel (WORKFLOWS.md rule 13)', () => {
   test('the allow-list covers both bare and us-prefixed inference-profile ids', () => {
     expect(WORKFLOW_MODEL_ALLOWLIST).toContain('anthropic.claude-sonnet-4-6');
     expect(WORKFLOW_MODEL_ALLOWLIST).toContain('us.anthropic.claude-sonnet-4-6');
+  });
+
+  // Every geography `resolveBedrockGeoRegion` ACCEPTS, not a hand-picked pair.
+  // `-c bedrockGeoRegion=eu` synths and deploys today, so an allow-list carrying only
+  // bare/`us.`/`global.` rejects every model-pinning workflow at admission on five of
+  // the seven — and the previous hardcoded ['us','global'] could not see it, while its
+  // comment claimed the others were undeployable. Derived, so a geography the CDK adds
+  // widens this test rather than silently escaping it.
+  const DEPLOYABLE_GEOS = BEDROCK_GEO_REGIONS;
+
+  test('the allow-list covers every GRANTED model in every geography it may be deployed with', () => {
+    // The real invariant: parity with the IAM grant list, not internal pairing.
+    //
+    // The previous version only checked that each entry had a matching bare/prefixed
+    // partner WITHIN the allow-list. That is satisfiable while being wrong in both
+    // directions, and both were live: three granted models had no `global.` form (so
+    // a workflow pinning one was rejected at admission on a global deploy), and an
+    // invented model pair passed the whole suite despite being granted nothing.
+    //
+    // Admission compares the literal string a workflow pins, and a deployment may run
+    // any geography, so every granted model needs its bare form plus a form for each
+    // geography a deploy could select.
+    const missing: string[] = [];
+    for (const bare of DEFAULT_BEDROCK_MODEL_IDS) {
+      if (!WORKFLOW_MODEL_ALLOWLIST.includes(bare)) missing.push(bare);
+      for (const geo of DEPLOYABLE_GEOS) {
+        const id = `${geo}.${bare}`;
+        if (!WORKFLOW_MODEL_ALLOWLIST.includes(id)) missing.push(id);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  test('the allow-list is exactly the granted set × every geography (admission is geo-blind)', () => {
+    // NOT a grant-parity proof, and worth being explicit about: both sides are built by
+    // the same `flatMap` over the same two constants, so this can only fail if that
+    // one-line derivation is edited. What it does pin is that the derivation stays
+    // exactly "granted models × all geographies" — which means six of the seven
+    // geographies are admitted while the deploy grants none of them. That gap is
+    // deliberate and tracked in #846; the fallback is a turn-0 AccessDenied.
+    const grantedForms = new Set<string>();
+    for (const bare of DEFAULT_BEDROCK_MODEL_IDS) {
+      grantedForms.add(bare);
+      for (const geo of DEPLOYABLE_GEOS) grantedForms.add(`${geo}.${bare}`);
+    }
+    const ungranted = WORKFLOW_MODEL_ALLOWLIST.filter((id) => !grantedForms.has(id));
+    expect(ungranted).toEqual([]);
   });
 });

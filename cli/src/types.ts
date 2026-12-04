@@ -30,6 +30,88 @@ export type ResolvedWorkflow = {
   readonly version: string;
 };
 
+/**
+ * A resolved registry-asset pin stamped on the TaskRecord for audit (#246).
+ * Mirrors ``cdk/src/handlers/shared/types.ts::ResolvedAssetTriple``.
+ */
+export type ResolvedAssetTriple = {
+  readonly kind: string;
+  readonly id: string;
+  readonly version: string;
+};
+
+// --- Agent asset registry (#246) API wire types ------------------------------
+// Mirrors ``cdk/src/handlers/shared/types.ts`` per the CLI types-sync contract.
+
+/** `POST /registry/records` request body. */
+export type RegistryPublishRequest = {
+  readonly kind: string;
+  readonly namespace: string;
+  readonly name: string;
+  /** semver string, immutable once written. */
+  readonly asset_version: string;
+  /** discovery descriptor body (server.json / SKILL.md / arbitrary JSON). */
+  readonly discovery: Record<string, unknown>;
+  /** ABCA runtime payload (connection config / cedar text / prompt fragment). */
+  readonly runtime: Record<string, unknown>;
+  /** force CUSTOM (verbatim) storage instead of a native descriptor. */
+  readonly custom?: boolean;
+  /** dev convenience: drive create→submit→approve so the record resolves. */
+  readonly auto_approve?: boolean;
+};
+
+/** One version row in a `show` response. */
+export type RegistryVersionSummary = {
+  readonly version: string;
+  readonly status: string;
+  readonly created_at: string | null;
+  readonly publisher: string | null;
+  /** True when the record's descriptor payload failed to parse. `publisher` lives
+   *  in the erased payload so it is unrecoverable (reads `null`); `created_at` is
+   *  envelope data and is nulled only by the `show` marker's convention, not
+   *  because it is lost. Surfaced rather than hidden so a corrupt version is
+   *  visible to operators (#791). */
+  readonly malformed?: boolean;
+};
+
+/** `GET /registry/records/{kind}/{namespace}/{name}` response — one asset's
+ *  versions. Mirrors cdk/src/handlers/shared/types.ts (types-sync contract). */
+export type RegistryShowResponse = {
+  readonly kind: string;
+  readonly namespace: string;
+  readonly name: string;
+  readonly versions: readonly RegistryVersionSummary[];
+};
+
+/** A record envelope returned by publish / show. */
+export type RegistryRecordResponse = {
+  readonly kind: string;
+  readonly namespace: string;
+  readonly name: string;
+  readonly version: string;
+  readonly status: string;
+  readonly storage_mode: string;
+};
+
+/** `GET /registry/resolve?ref=…` response. */
+export type RegistryResolveResponse = {
+  readonly kind: string;
+  readonly namespace: string;
+  readonly name: string;
+  readonly version: string;
+  readonly runtime: Record<string, unknown>;
+  readonly warnings: readonly string[];
+};
+
+/** One asset row in a `list` response. */
+export type RegistryListEntry = {
+  readonly kind: string;
+  readonly namespace: string;
+  readonly name: string;
+  readonly latest_version: string | null;
+  readonly status: string;
+};
+
 /** Shared across all attachment interfaces. Add new types here (e.g., 'audio'). */
 export type AttachmentType = 'image' | 'file' | 'url';
 
@@ -41,6 +123,7 @@ export type AttachmentType = 'image' | 'file' | 'url';
  */
 export type TaskStatusType =
   | 'PENDING_UPLOADS'
+  | 'QUEUED'
   | 'SUBMITTED'
   | 'HYDRATING'
   | 'RUNNING'
@@ -66,7 +149,7 @@ export type TaskStatusType =
 export type ChannelSource = 'api' | 'webhook' | 'slack' | 'linear' | 'jira';
 
 /** Error categories produced by the runtime error classifier. */
-export type ErrorCategoryType = 'auth' | 'network' | 'concurrency' | 'compute' | 'agent' | 'guardrail' | 'config' | 'timeout' | 'unknown';
+export type ErrorCategoryType = 'auth' | 'network' | 'concurrency' | 'compute' | 'agent' | 'guardrail' | 'config' | 'timeout' | 'blocked' | 'unknown';
 
 /** Structured classification of a task error (computed by the API from error_message). */
 export interface ErrorClassification {
@@ -75,16 +158,26 @@ export interface ErrorClassification {
   readonly description: string;
   readonly remedy: string;
   readonly retryable: boolean;
+  /** Retry-semantics axis: transient (self-heals on retry) vs service (admin
+   *  must fix) vs user (change the request/code). Optional (older classifications
+   *  omit it; absent ⇒ user). Inlined (not a named export) to mirror the cdk
+   *  ErrorClassification field without introducing a CLI-only exported type. */
+  readonly errorClass?: 'transient' | 'service' | 'user';
 }
 
 /** Task detail returned by GET /v1/tasks/{task_id}. */
 export interface TaskDetail {
+  /** Configured MicroVM approval-wait delay; 0 disables sleep. Absent on legacy records. */
+  readonly microvm_sleep_after_s?: number;
   readonly task_id: string;
   readonly status: TaskStatusType;
   /** ``null`` for a repo-less workflow (#248 Phase 3). */
   readonly repo: string | null;
   readonly issue_number: number | null;
+  readonly issue_title: string | null;
   readonly resolved_workflow: ResolvedWorkflow | null;
+  /** Registry assets resolved for this task (#246); null when none pinned. */
+  readonly resolved_assets: ResolvedAssetTriple[] | null;
   readonly pr_number: number | null;
   readonly task_description: string | null;
   readonly branch_name: string;
@@ -105,19 +198,40 @@ export interface TaskDetail {
   readonly updated_at: string;
   readonly started_at: string | null;
   readonly completed_at: string | null;
+  /** ISO timestamp of the agent's last heartbeat (45 s cadence on agentcore and
+   *  lambda-microvm, once at start on ecs); ``null`` before the first beat or on
+   *  tasks that never ran. The
+   *  platform's only in-guest liveness signal, surfaced through the API as of
+   *  ADR-021 P2r2-F11 — it was written and consumed internally but hidden from
+   *  every operator, which produced a wrong live-verification conclusion. Mirrors
+   *  ``cdk/src/handlers/shared/types.ts::TaskDetail``. */
+  readonly agent_heartbeat_at: string | null;
+  /** The compute backend the task's session was started on; ``null`` before a
+   *  session starts and on records that predate the field. What a heartbeat
+   *  says differs by backend, so a reader of ``agent_heartbeat_at`` needs it.
+   *  Inlined, like ``errorClass`` above: the CDK types file does not export
+   *  the union's name. */
+  readonly compute_type: 'agentcore' | 'ecs' | 'lambda-microvm' | null;
   readonly duration_s: number | null;
   readonly cost_usd: number | null;
   readonly build_passed: boolean | null;
+  /** Post-run lint gate result (#515); null on tasks that predate the field. */
+  readonly lint_passed: boolean | null;
+  /** OTEL trace id (32-char hex) for cross-plane correlation (#515); null when
+   *  unavailable or on tasks that predate the field. */
+  readonly otel_trace_id: string | null;
   readonly max_turns: number | null;
   readonly max_budget_usd: number | null;
-  /** Rev-5 DATA-1: attempts counter from the SDK (may be `max_turns + 1`
-   *  when `agent_status='error_max_turns'` — the aborted attempt is
-   *  counted). Required to match ``cdk/src/handlers/shared/types.ts``
-   *  (server always emits the field, defaulted to ``null`` in
-   *  ``toTaskDetail`` when absent on the record). */
+  /** Rev-5 DATA-1: the Claude Code CLI's own turn count, kept for
+   *  debugging. Not the count `max_turns` limits, and it can exceed the
+   *  limit on a task that never reached it: see ``TaskResult`` in
+   *  ``agent/src/models.py``. Required to match
+   *  ``cdk/src/handlers/shared/types.ts`` (server always emits the field,
+   *  defaulted to ``null`` in ``toTaskDetail`` when absent on the record). */
   readonly turns_attempted: number | null;
-  /** Rev-5 DATA-1: turns that actually completed (clamped to
-   *  `max_turns` when the cap tripped). Required; see
+  /** Rev-5 DATA-1: turns that actually completed: the model's answers,
+   *  which is what `max_turns` limits (clamped to it). ``bgagent status``
+   *  shows it against the limit once the task has finished. Required; see
    *  ``turns_attempted`` above. */
   readonly turns_completed: number | null;
   /** Whether the task was submitted with ``--trace``. Surfaces in
@@ -146,6 +260,18 @@ export interface TaskDetail {
   /** Cedar HITL: when ``status = AWAITING_APPROVAL``, the
    *  ``request_id`` of the pending approval row. Null otherwise. */
   readonly awaiting_approval_request_id: string | null;
+  /** Admission queue (#441): ISO timestamp the task first entered
+   *  QUEUED; null for tasks that were admitted directly. Mirrors
+   *  ``cdk/src/handlers/shared/types.ts::TaskDetail``. */
+  readonly queued_at: string | null;
+  /** Admission queue (#441): 1-based FIFO position among the caller's
+   *  QUEUED tasks when ``status = QUEUED``; null otherwise. Computed
+   *  at read time by the server — it changes as the queue drains. */
+  readonly queue_position: number | null;
+  /** Admission queue (#441): rough ETA (seconds) until pickup, derived
+   *  from queue position and recent task durations. Null when
+   *  ``queue_position`` is null. */
+  readonly estimated_wait_s: number | null;
 }
 
 /** Response body of ``GET /v1/tasks/{task_id}/trace`` (design §10.1). */
@@ -156,6 +282,63 @@ export interface TraceUrlResponse {
   readonly expires_at: string;
 }
 
+/**
+ * Verification verdict in a {@link ReplayBundle}. Mirrors
+ * ``cdk/src/handlers/shared/types.ts::VerificationReport``. Either field is
+ * ``null`` when the corresponding gate did not run / predates persistence.
+ */
+export interface VerificationReport {
+  readonly build_passed: boolean | null;
+  readonly lint_passed: boolean | null;
+}
+
+/**
+ * A single event embedded in a {@link ReplayBundle}. Mirrors
+ * ``cdk/src/handlers/shared/types.ts::ReplayEvent``. Normalized to the same
+ * shape as the events feed ({@link TaskEvent}): ``task_id``/``ttl`` stripped and
+ * ``metadata`` defaulted to ``{}``, so ``event.metadata.x`` is always safe.
+ */
+export interface ReplayEvent {
+  readonly event_id: string;
+  readonly event_type: string;
+  readonly timestamp: string;
+  readonly metadata: Record<string, unknown>;
+  // Correlation envelope (#245): present per-event when the source stamped it.
+  readonly user_id?: string;
+  readonly repo?: string;
+  readonly trace_id?: string;
+}
+
+/**
+ * Truncation marker on a {@link ReplayBundle}. Mirrors
+ * ``cdk/src/handlers/shared/types.ts::ReplayTruncation``. Non-null when the
+ * event list was clipped by a cap; ``null`` when the full list fit.
+ */
+export interface ReplayTruncation {
+  readonly reason: 'max_events' | 'max_bytes';
+  readonly returned_events: number;
+}
+
+/**
+ * Response body of ``GET /v1/tasks/{task_id}/replay`` (#515). Mirrors
+ * ``cdk/src/handlers/shared/types.ts::ReplayBundle``. Aggregates existing
+ * telemetry; absent sources are ``null``/empty rather than omitted.
+ */
+export interface ReplayBundle {
+  readonly task_id: string;
+  readonly workflow_ref: string | null;
+  readonly resolved_workflow: ResolvedWorkflow | null;
+  readonly prompt_version: string | null;
+  readonly events: ReplayEvent[];
+  readonly events_truncation: ReplayTruncation | null;
+  readonly verification: VerificationReport | null;
+  readonly trace_uri: string | null;
+  readonly otel_trace_id: string | null;
+  readonly session_id: string | null;
+  readonly cost_usd: number | null;
+  readonly collected_at: string;
+}
+
 /** Task summary returned by GET /v1/tasks list responses. */
 export interface TaskSummary {
   readonly task_id: string;
@@ -163,13 +346,157 @@ export interface TaskSummary {
   /** ``null`` for a repo-less workflow (#248 Phase 3). */
   readonly repo: string | null;
   readonly issue_number: number | null;
+  readonly issue_title: string | null;
   readonly resolved_workflow: ResolvedWorkflow | null;
+  /** Registry assets resolved for this task (#246); null when none pinned. */
+  readonly resolved_assets: ResolvedAssetTriple[] | null;
   readonly pr_number: number | null;
   readonly task_description: string | null;
   readonly branch_name: string;
   readonly pr_url: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  /**
+   * Last in-guest liveness beat (ISO-8601), or ``null`` when the agent has not
+   * beaten yet, on a substrate whose agent never beats, or on records predating
+   * the field.
+   *
+   * On the SUMMARY as well as the detail (ADR-021 P2r2-F11 follow-up) because
+   * liveness is a list-level question: "is anything still alive?" is asked across
+   * tasks, and answering it one `bgagent status` at a time is how a hung task
+   * goes unnoticed. The field's history is the argument — while `toTaskDetail`
+   * omitted it, `bgagent status` reported `None` against a 6-second-old DynamoDB
+   * value, and that produced a WRONG live-verification conclusion attributed to a
+   * different defect entirely. Keep in sync with the sibling declaration in the
+   * other package's `types.ts`.
+   */
+  readonly agent_heartbeat_at: string | null;
+  /** The compute backend the task's session was started on; ``null`` before a
+   *  session starts and on records that predate the field. On the summary beside
+   *  ``agent_heartbeat_at``, because what a heartbeat says differs by backend. */
+  readonly compute_type: 'agentcore' | 'ecs' | 'lambda-microvm' | null;
+  /**
+   * Estimated spend in USD (null until the agent reports one). On the summary so a
+   * cost view can total a page of tasks without one detail call per task.
+   */
+  readonly cost_usd: number | null;
+  /** When the task reached a terminal state (null while it runs). */
+  readonly completed_at: string | null;
+  /** Where the task was submitted from (console/CLI API, webhook, Slack, Linear, Jira). */
+  readonly channel_source: ChannelSource;
+}
+
+/** Authenticated caller's personal monthly budget status. */
+export interface PersonalBudgetStatus {
+  /** UTC calendar month in ``YYYY-MM`` form. */
+  readonly period: string;
+  /** First instant of the next UTC calendar month. */
+  readonly resets_at: string;
+  /** Whether an administrator configured a recurring personal limit. */
+  readonly configured: boolean;
+  /** Estimated terminal-task spend attributed to the caller this month. */
+  readonly spend_usd: number;
+  /** Configured recurring limit, or null when no personal limit exists. */
+  readonly monthly_limit_usd: number | null;
+  /** Non-negative estimated amount remaining, or null without a limit. */
+  readonly remaining_usd: number | null;
+  /** Percentage of the configured limit used, or null without a limit. */
+  readonly utilization_percent: number | null;
+  /** Whether the administrator enabled admission hard-stop enforcement. */
+  readonly hard_stop: boolean;
+  /** Whether the configured hard stop is currently blocking new tasks. */
+  readonly hard_stop_active: boolean;
+}
+
+/** What a finished task counts as on the scoreboard. `failed`, `cancelled` and `timed_out` are the statuses of those names; `verified_pr`, `unverified_pr` and `no_new_pr` split the completed tasks. */
+export type TaskOutcome = 'verified_pr' | 'unverified_pr' | 'no_new_pr' | 'failed' | 'cancelled' | 'timed_out';
+
+/** A place the work waited for, or was redirected by, a person. `approve` counts approval requests, whatever the answer. */
+export type TouchpointKind = 'approve' | 'clarify' | 'follow_up' | 'cancel';
+
+/** The state on GitHub of a new pull request that ABCA follows, as its reads recorded it. `unread`: no read has recorded one yet, or a read found no pull request of the task under the recorded number and does not ask again. In `pull_requests` it is the state at the period's end: a merge or a close after that end counts as `open`. */
+export type PullRequestState = 'merged' | 'closed' | 'open' | 'unread';
+
+/** How far back a scoreboard looks: that many days up to now. */
+export type ScoreboardRange = '7d' | '30d';
+
+/** `count` of `total`. A rate is count / total; with a total of 0 there is none. */
+export interface Fraction {
+  readonly count: number;
+  readonly total: number;
+}
+
+/** A count, with the ids of up to 10 of the tasks behind it. */
+export interface Flagged {
+  readonly count: number;
+  readonly task_ids: readonly string[];
+}
+
+/** The median and the 90th percentile of durations in whole seconds, and how many durations there are. */
+export interface DurationSummary {
+  readonly p50: number;
+  readonly p90: number;
+  readonly count: number;
+}
+
+/** The scoreboard's numbers over the tasks that finished in one period. */
+export interface ScoreboardPeriod {
+  /** ISO bounds: tasks that finished at or after `from` and before `to`. The current period has no upper test: a finish time ahead of the clock belongs to it. */
+  readonly from: string;
+  readonly to: string;
+  /** Tasks that reached a terminal state, and their split. */
+  readonly finished: number;
+  readonly outcomes: Readonly<Record<TaskOutcome, number>>;
+  /** Seconds from task creation to a verified pull request; null when there is none. With fewer than 10 values, `p90` is the largest or close to it. */
+  readonly time_to_verified_pr_s: DurationSummary | null;
+  /** Median seconds from creation to the start of the session, time in the admission queue included, over the verified pull requests above whose start is known; null when there is none. */
+  readonly wait_p50_s: number | null;
+  /** Tasks that waited in the admission queue, of the tasks that waited or ran. */
+  readonly queued: Fraction;
+  /** Verified pull requests, of the tasks that asked for a new pull request. */
+  readonly verified: Fraction;
+  /** New pull requests with no follow-up task before the period's end (a follow-up known to have changed no code is not one), of the new pull requests whose number is known. */
+  readonly not_reworked: Fraction;
+  /** Verified pull requests whose task never stopped for a person, of the tasks that asked for a new pull request. */
+  readonly untouched: Fraction;
+  /** Touchpoints on coding tasks. Shown per verified pull request: divide the sum by `outcomes.verified_pr`. */
+  readonly touchpoints: Readonly<Record<TouchpointKind, number>>;
+  /** Recorded spend of coding tasks, all outcomes, to the micro-dollar. Shown per verified pull request: divide by `outcomes.verified_pr`. */
+  readonly spend_usd: number;
+  /** Coding tasks that ran and recorded no cost: `spend_usd` under-counts by them. */
+  readonly uncosted: number;
+  /** Finished tasks of any kind, not only coding tasks, that a guardrail stopped; newest first. Each is also one of `outcomes.failed`. */
+  readonly guardrail_stops: Flagged;
+  /** Finished tasks of any kind that were submitted with every approval granted in advance; newest first. */
+  readonly blanket_approvals: Flagged;
+  /** Coding tasks that stopped for at least one approval request, of the coding tasks that ran. */
+  readonly gated: Fraction;
+  /** The new pull requests of the period that ABCA follows, by their state at the period's end: the four add up to those pull requests. A pull request opened by a task of an orchestration is not followed, and is in none of them. Shown as the merged share: `merged` of `merged` + `closed` + `open`, with `unread` outside it. */
+  readonly pull_requests: Readonly<Record<PullRequestState, number>>;
+  /** Merged pull requests nobody sent back first (no change request by a reviewer with write access, no reworking follow-up before the merge), of the merged ones. */
+  readonly merged_clean: Fraction;
+  /** Seconds from task creation to the merge, over the pull requests merged before the period's end; null when none was merged. */
+  readonly time_to_merge_s: DurationSummary | null;
+  /** Seconds from the end of the task to the first review of its pull request by a person with write access to the repository, other than the pull request's author, over the merged ones that had one; null when none had. A review before that end counts as 0. */
+  readonly first_review_s: DurationSummary | null;
+}
+
+/** GET /v1/tasks?view=scoreboard: the caller's scoreboard for a range. */
+export interface Scoreboard {
+  readonly range: ScoreboardRange;
+  /** The read hit its cap inside the current period: `current` starts later than the range asked for, and `previous` is null. */
+  readonly truncated: boolean;
+  readonly current: ScoreboardPeriod;
+  /** The period of equal length before `current`; null when the read did not cover it. */
+  readonly previous: ScoreboardPeriod | null;
+  /**
+   * New pull requests that ABCA follows and that were open at its last read more than 7 days
+   * after their task finished, oldest first, over the tasks of both periods. Null when the
+   * count is not known: the read did not cover the earlier period, so the pull requests of
+   * the tasks it left out would be missing; or some pull requests are that old and ABCA has
+   * read none of them on GitHub.
+   */
+  readonly open_over_7d: Flagged | null;
 }
 
 /** Task event returned by GET /v1/tasks/{task_id}/events. */
@@ -178,25 +505,11 @@ export interface TaskEvent {
   readonly event_type: string;
   readonly timestamp: string;
   readonly metadata: Record<string, unknown>;
-}
-
-/**
- * Query parameters accepted by GET /v1/tasks/{task_id}/events.
- *
- * ``after`` and ``next_token`` are mutually exclusive — if both are sent the
- * server prefers ``after`` (and logs a warning). ``after`` is a ULID event_id
- * cursor used by the CLI to catch up on the next polling iteration. Keep in
- * sync with ``cdk/src/handlers/shared/types.ts``.
- */
-export interface GetTaskEventsQuery {
-  readonly limit?: number;
-  readonly next_token?: string;
-  readonly after?: string;
-  /**
-   * When ``"1"``, requests events in descending ``event_id`` order
-   * (newest first). Mutually exclusive with ``after`` on the server.
-   */
-  readonly desc?: string;
+  // Correlation envelope (#245): present per-event when the source stamped it;
+  // absent on task_created and pre-envelope safety-net writers.
+  readonly user_id?: string;
+  readonly repo?: string;
+  readonly trace_id?: string;
 }
 
 /** Wire format — parsed from untrusted JSON. Validate before use. */
@@ -236,6 +549,8 @@ export interface CreateTaskResponse extends TaskDetail {
 
 /** Create task request body for POST /v1/tasks. */
 export interface CreateTaskRequest {
+  /** MicroVM approval-wait seconds before sleep (0 = off, omitted = the platform default). Does not extend approval deadlines. */
+  readonly microvm_sleep_after_s?: number;
   /** Optional since #248 Phase 3: repo-less workflows submit without it. */
   readonly repo?: string;
   readonly issue_number?: number;
@@ -342,6 +657,51 @@ export interface CreateWebhookResponse {
   readonly webhook_id: string;
   readonly name: string;
   readonly secret: string;
+  /** URL that external systems post tasks to; the same for every webhook of a deployment. */
+  readonly webhook_url: string;
+  readonly created_at: string;
+}
+
+/**
+ * Scopes a platform API key may hold. Mirrors
+ * ``cdk/src/handlers/shared/types.ts`` per the CLI types-sync contract.
+ */
+export type ApiKeyScope = 'webhooks:manage' | 'webhooks:invoke' | 'tasks:read' | 'tasks:cancel';
+
+/** Scopes recognized by the platform. Order is not significant. */
+export const API_KEY_SCOPES: readonly ApiKeyScope[] = [
+  'webhooks:manage',
+  'webhooks:invoke',
+  'tasks:read',
+  'tasks:cancel',
+];
+
+/** Platform API key detail returned by API responses. */
+export interface ApiKeyDetail {
+  readonly key_id: string;
+  readonly name: string;
+  readonly scopes: readonly ApiKeyScope[];
+  readonly status: 'active' | 'revoked';
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly expires_at: string | null;
+  readonly revoked_at: string | null;
+}
+
+/** Create API key request body for POST /v1/api-keys. */
+export interface CreateApiKeyRequest {
+  readonly name: string;
+  readonly scopes?: readonly ApiKeyScope[];
+  readonly expires_at?: string;
+}
+
+/** Create API key response — includes the key material (shown only once). */
+export interface CreateApiKeyResponse {
+  readonly key_id: string;
+  readonly name: string;
+  readonly key: string;
+  readonly scopes: readonly ApiKeyScope[];
+  readonly expires_at: string | null;
   readonly created_at: string;
 }
 
@@ -367,6 +727,45 @@ export interface LinearLinkResponse {
   readonly linked_at?: string;
 }
 
+/** Linear remove-workspace response from DELETE /v1/linear/workspaces/{slug}.
+ *
+ * `status` is `revoked` for the default soft-removal (registry row kept with
+ * `status=revoked` and `revoked_reason=admin_removed` for audit) or `purged`
+ * when the row was deleted outright (`--purge`). A revoked row no longer
+ * resolves tokens: the OAuth resolver refuses any non-active row, and
+ * `admin_removed` is deliberately not the one reason it re-probes instead of
+ * refusing — so the removal is terminal, not a latch a later vault probe can
+ * clear. Project→repo mappings are not touched (they carry no workspace id and
+ * are removed by project id).
+ *
+ * `provider_name` is present only for vault-managed workspaces, and its
+ * presence means **teardown is not finished**: an AgentCore OAuth2 credential
+ * provider survives outside CloudFormation, still holding the Linear client
+ * secret and a live, self-refreshing grant. The CLI prints the
+ * `delete-oauth2-credential-provider` follow-up when it is set. */
+export interface LinearRemoveWorkspaceResponse {
+  readonly workspace_slug: string;
+  readonly linear_workspace_id: string;
+  readonly status: 'revoked' | 'purged';
+  /**
+   * What happened to the per-workspace `bgagent-linear-oauth-<slug>` secret.
+   * Three states, not a boolean, because "nothing was deleted" does not always
+   * mean "teardown is complete":
+   * - `deleted` — a live secret was destroyed by this call.
+   * - `absent` — there was supposed to be one and it is already gone (a re-run,
+   *   or a prior partial teardown). Idempotent success.
+   * - `not_applicable` — the workspace is vault-managed and never had a Secrets
+   *   Manager secret of its own; its credential lives in the AgentCore provider
+   *   named by `provider_name`, which this endpoint does **not** delete.
+   *
+   * Inlined rather than given its own exported alias: `check-types-sync.ts`
+   * treats every exported CLI type as drift unless CDK exports it too, and the
+   * handler's matching shape is a module-local interface there.
+   */
+  readonly secret: 'deleted' | 'absent' | 'not_applicable';
+  readonly provider_name?: string;
+}
+
 /** Jira link response from POST /v1/jira/link.
  *
  * Mirrors LinearLinkResponse semantics: `dry_run: true` returns the
@@ -386,9 +785,17 @@ export interface JiraLinkResponse {
 /** CLI config stored in ~/.bgagent/config.json. */
 export interface CliConfig {
   readonly api_url: string;
+  /** URL of the agent asset registry API (#246), which is a separate API
+   *  Gateway from `api_url` (see RegistryApiUrl stack output). Optional for
+   *  backward compatibility with configs written before the registry shipped;
+   *  `bgagent registry` commands require it. */
+  readonly registry_api_url?: string;
   readonly region: string;
   readonly user_pool_id: string;
   readonly client_id: string;
+  /** Stack the config was read from (`bgagent setup`, `configure --stack-name`); lets
+   *  feature guards check a stack when a subcommand takes no `--stack-name`. */
+  readonly stack_name?: string;
 }
 
 /** Cached credentials stored in ~/.bgagent/credentials.json.
@@ -404,7 +811,7 @@ export interface Credentials {
 }
 
 /** Terminal task statuses. */
-export const TERMINAL_STATUSES = ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMED_OUT'] as const;
+export const TERMINAL_STATUSES: readonly TaskStatusType[] = ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMED_OUT'];
 
 /**
  * Default coding workflow id. A bare ``bgagent submit --repo X --task Y``
@@ -434,14 +841,6 @@ export type ApprovalScope =
   | `bash_pattern:${string}`
   | `write_path:${string}`
   | `rule:${string}`;
-
-/** Approval row terminal / pending status. */
-export type ApprovalStatus =
-  | 'PENDING'
-  | 'APPROVED'
-  | 'DENIED'
-  | 'TIMED_OUT'
-  | 'STRANDED';
 
 /** POST /v1/tasks/{task_id}/approve request body. */
 export interface ApprovalRequest {
@@ -536,8 +935,10 @@ export const APPROVAL_TIMEOUT_S_MIN = 30;
 /** Upper bound on approval_timeout_s submission (before maxLifetime clip). */
 export const APPROVAL_TIMEOUT_S_MAX = 3600;
 
-/** Default approval_timeout_s when the submit payload omits it. */
-export const APPROVAL_TIMEOUT_S_DEFAULT = 300;
+/** Per-task MicroVM sleep delay bounds; zero disables automatic sleep. */
+export const MICROVM_SLEEP_AFTER_S_MIN = 0;
+export const MICROVM_SLEEP_AFTER_S_MAX = 3600;
+export const MICROVM_SLEEP_AFTER_S_DEFAULT = 60;
 
 /** Minimum allowed max_budget_usd (1 cent).
  *  Sourced from ``contracts/constants.json`` via cdk types.ts (#258). */

@@ -22,7 +22,7 @@ import { CliError } from '../errors';
 import { DEFAULT_STACK_NAME, resolveOperatorContext } from '../operator-context';
 import { assertRepoFormat } from '../repo-lookup';
 import { buildRuntimeStatusReport } from '../runtime-status';
-import { getStackOutput } from '../stack-outputs';
+import { getStackOutputs } from '../stack-outputs';
 
 const REPO_WIDTH = 36;
 const COMPUTE_WIDTH = 12;
@@ -41,9 +41,18 @@ export function makeRuntimeCommand(): Command {
       .action(async (opts) => {
         if (opts.repo) assertRepoFormat(opts.repo);
         const { region, stackName } = resolveOperatorContext(opts);
-        const [repoTableName, platformRuntimeArn] = await Promise.all([
-          getStackOutput(region, stackName, 'RepoTableName'),
-          getStackOutput(region, stackName, 'RuntimeArn'),
+        const {
+          RepoTableName: repoTableName,
+          RuntimeArn: platformRuntimeArn,
+          ComputeSubstrate: computeSubstrate,
+          ComputeDeploymentMode: computeDeploymentMode,
+          ComputeTypes: computeTypes,
+        } = await getStackOutputs(region, stackName, [
+          'RepoTableName',
+          'RuntimeArn',
+          'ComputeSubstrate',
+          'ComputeDeploymentMode',
+          'ComputeTypes',
         ]);
         if (!repoTableName) {
           throw new CliError(
@@ -55,7 +64,7 @@ export function makeRuntimeCommand(): Command {
           region,
           repoTableName,
           platformRuntimeArn,
-          { repo: opts.repo },
+          { repo: opts.repo, deployment: { stackName, computeSubstrate, computeDeploymentMode, computeTypes } },
         );
 
         if (opts.output === 'json') {
@@ -64,7 +73,12 @@ export function makeRuntimeCommand(): Command {
         }
 
         console.log('Runtime status is resolved per blueprint (RepoTable) with platform defaults.');
-        console.log(`Platform default RuntimeArn: ${platformRuntimeArn ?? '(stack output missing)'}`);
+        const selectedComputeType = report.compute_deployment.default_compute_type;
+        console.log(`Platform default compute: ${selectedComputeType}`);
+        console.log(`Compute deployment mode: ${report.compute_deployment.compute_deployment_mode ?? 'legacy additive'}`);
+        console.log(`ComputeSubstrate: ${report.compute_deployment.compute_substrate ?? '(stack output missing)'}`);
+        console.log(`ComputeTypes: ${report.compute_deployment.compute_types?.join(', ') ?? '(legacy stack output missing)'}`);
+        if (selectedComputeType === 'agentcore') console.log(`Platform default RuntimeArn: ${platformRuntimeArn ?? '(stack output missing)'}`);
         console.log();
 
         if (report.blueprints.length === 0) {
@@ -72,17 +86,21 @@ export function makeRuntimeCommand(): Command {
           return;
         }
 
-        console.log('Per-blueprint effective compute:');
+        console.log('Per-blueprint compute configuration:');
         console.log(
           `${'REPO'.padEnd(REPO_WIDTH)} ${'STATUS'.padEnd(10)} `
           + `${'COMPUTE'.padEnd(COMPUTE_WIDTH)} RUNTIME_ARN (source)`,
         );
         for (const b of report.blueprints) {
-          const runtimeLabel = b.runtime_arn
-            ? `${b.runtime_arn} (${b.runtime_arn_source})`
-            : b.compute_type === 'ecs'
-              ? '(n/a — ECS uses platform cluster)'
-              : '(missing)';
+          const runtimeLabel = !b.compute_available
+            ? `UNAVAILABLE: ${b.configuration_error}`
+            : b.runtime_arn
+              ? `${b.runtime_arn} (${b.runtime_arn_source})`
+              : b.compute_type === 'ecs'
+                ? '(n/a — ECS uses platform cluster)'
+                : b.compute_type === 'lambda-microvm'
+                  ? '(n/a — Lambda MicroVMs are platform-managed)'
+                  : '(missing)';
           console.log(
             `${b.repo.padEnd(REPO_WIDTH)} ${b.status.padEnd(10)} `
             + `${b.compute_type.padEnd(COMPUTE_WIDTH)} ${runtimeLabel}`,
@@ -110,6 +128,14 @@ export function makeRuntimeCommand(): Command {
           for (const ecs of report.ecs_substrates) {
             console.log(`  repos: ${ecs.used_by_repos.join(', ')}`);
             console.log(`  note: ${ecs.note}`);
+          }
+        }
+
+        if ((report.lambda_microvm_substrates ?? []).length > 0) {
+          console.log('\nLambda MicroVM compute substrates:');
+          for (const microvm of report.lambda_microvm_substrates ?? []) {
+            console.log(`  repos: ${microvm.used_by_repos.join(', ')}`);
+            console.log(`  note: ${microvm.note}`);
           }
         }
       }),

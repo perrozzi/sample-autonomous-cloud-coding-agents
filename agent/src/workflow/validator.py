@@ -46,8 +46,18 @@ _REPO_ONLY_KINDS = frozenset(
 
 # Built-in (Phase 1-3) policy modules / MCP servers. Registry refs (registry://)
 # are accepted syntactically now and resolved against #246 in Phase 4 (rule 8).
+#
+# This is a LENIENT acceptance check for the workflow validator only — it admits
+# both the legacy 2-segment illustrative form (``registry://prompt/name``, still
+# used by the workflow-validation corpus) and the strict #246 3-segment form
+# (``registry://mcp_server/ns/name@^1.4.1``). The authoritative #246 grammar is
+# ``registry.ref.parse_ref`` (mirrored in registry/ref.ts); resolution enforces
+# the strict form. The kind segment gains ``_`` (snake_case kinds) and an optional
+# ``@<constraint>`` suffix so a valid strict ref never fails this check.
 _BUILTIN_REF = re.compile(r"^builtin/[a-z][a-z0-9_]*$")
-_REGISTRY_REF = re.compile(r"^registry://[a-z][a-z0-9-]*/[a-z0-9][a-z0-9./-]*$")
+_REGISTRY_REF = re.compile(
+    r"^registry://[a-z][a-z0-9_-]*/[a-z0-9][a-z0-9./-]*(?:/[a-z0-9][a-z0-9._-]*)?(?:@[\^~]?\S+)?$"
+)
 
 # Mutating built-in tools — forbidden under the read-only tier (rule 6) and when
 # read_only:true (rule 4, shape half is in the schema).
@@ -158,18 +168,22 @@ def _rule_3_repo_less_steps(data: dict[str, Any]) -> list[str]:
 
 
 def _rule_4_read_only_no_pr_create(data: dict[str, Any]) -> list[str]:
-    """read_only ⇒ no ensure_pr that creates/pushes (writes the tree)."""
+    """read_only ⇒ no ensure_pr that creates/pushes (writes the tree).
+
+    A step without a strategy counts as ``create``: that is what the runtime
+    runs it as.
+    """
     if not data.get("read_only", False):
         return []
-    msgs = []
-    for s in data.get("steps", []):
+    return [
+        f"read_only workflow may not ensure_pr with strategy {strategy!r}"
+        for s in data.get("steps", [])
         if (
             isinstance(s, dict)
             and s.get("kind") == "ensure_pr"
-            and s.get("strategy") in ("create", "push_resolve")
-        ):
-            msgs.append(f"read_only workflow may not ensure_pr with strategy {s.get('strategy')!r}")
-    return msgs
+            and (strategy := s.get("strategy") or "create") in ("create", "push_resolve")
+        )
+    ]
 
 
 def _rule_5_policy_floor(data: dict[str, Any]) -> list[str]:
@@ -179,8 +193,10 @@ def _rule_5_policy_floor(data: dict[str, Any]) -> list[str]:
     modules = _refs(data, "cedar_policy_modules")
     if "builtin/soft_deny" not in modules:
         return [
-            "writeable workflow (read_only:false) must include builtin/soft_deny in "
-            "agent_config.cedar_policy_modules (policy floor)"
+            (
+                "writeable workflow (read_only:false) must include builtin/soft_deny in "
+                "agent_config.cedar_policy_modules (policy floor)"
+            )
         ]
     return []
 
@@ -203,11 +219,11 @@ def _rule_6_tier_ceiling(data: dict[str, Any]) -> list[str]:
         if bad:
             msgs.append(f"read-only tier may not grant mutating tools: {bad}")
     if tier in ("standard", "read-only"):
-        for field in _ELEVATED_ONLY_FIELDS:
-            if ac.get(field):
-                msgs.append(
-                    f"{tier} tier may not declare {field} (extended reach requires tier: elevated)"
-                )
+        msgs.extend(
+            f"{tier} tier may not declare {field} (extended reach requires tier: elevated)"
+            for field in _ELEVATED_ONLY_FIELDS
+            if ac.get(field)
+        )
     return msgs
 
 
@@ -234,10 +250,11 @@ def _rule_8_refs_resolve(data: dict[str, Any]) -> list[str]:
     is caught universally here rather than only when it collides with the
     primary terminal outcome (rule 11).
     """
-    msgs = []
-    for kind in _step_kinds(data):
-        if kind not in _HANDLER_KINDS:
-            msgs.append(f"step kind {kind!r} has no registered handler")
+    msgs = [
+        f"step kind {kind!r} has no registered handler"
+        for kind in _step_kinds(data)
+        if kind not in _HANDLER_KINDS
+    ]
     for step in data.get("steps", []):
         if isinstance(step, dict) and step.get("kind") == "deliver_artifact":
             target = step.get("target")
@@ -254,11 +271,11 @@ def _rule_8_refs_resolve(data: dict[str, Any]) -> list[str]:
         "subagents",
         "prompt_fragments",
     ):
-        for ref in _refs(data, field):
-            if not _ref_resolves(ref):
-                msgs.append(
-                    f"{field} ref {ref!r} does not resolve (expected builtin/* or registry://)"
-                )
+        msgs.extend(
+            f"{field} ref {ref!r} does not resolve (expected builtin/* or registry://)"
+            for ref in _refs(data, field)
+            if not _ref_resolves(ref)
+        )
     return msgs
 
 
@@ -268,18 +285,19 @@ def _rule_9_required_inputs_satisfiable(data: dict[str, Any]) -> list[str]:
     if not ri:
         return []
     sources = set(data.get("hydration", {}).get("sources", []))
-    msgs = []
 
     def _satisfiable(name: str) -> bool:
         need = _INPUT_TO_SOURCE.get(name)
         return need is None or need in sources
 
-    for name in ri.get("all_of", []) or []:
-        if not _satisfiable(name):
-            msgs.append(
-                f"required input {name!r} needs hydration source "
-                f"{_INPUT_TO_SOURCE[name]!r}, which is not declared"
-            )
+    msgs = [
+        (
+            f"required input {name!r} needs hydration source "
+            f"{_INPUT_TO_SOURCE[name]!r}, which is not declared"
+        )
+        for name in ri.get("all_of", []) or []
+        if not _satisfiable(name)
+    ]
     one_of = ri.get("one_of", []) or []
     if one_of and not any(_satisfiable(n) for n in one_of):
         msgs.append(
@@ -318,8 +336,10 @@ def _rule_11_outcome_step_consistency(data: dict[str, Any]) -> list[str]:
 
         if not any(_produces(s) for s in deliver_steps):
             return [
-                f"terminal outcome {primary!r} requires a deliver_artifact step whose "
-                f"target produces it; none of the declared targets do"
+                (
+                    f"terminal outcome {primary!r} requires a deliver_artifact step whose "
+                    f"target produces it; none of the declared targets do"
+                )
             ]
     return []
 

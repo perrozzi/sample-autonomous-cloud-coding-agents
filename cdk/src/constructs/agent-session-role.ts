@@ -17,12 +17,13 @@
  *  SOFTWARE.
  */
 
-import { Duration } from 'aws-cdk-lib';
+import * as bedrock from '@aws-cdk/aws-bedrock-alpha';
+import { AspectPriority, Aspects, Duration, Lazy } from 'aws-cdk-lib';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { NagSuppressions } from 'cdk-nag';
-import { Construct } from 'constructs';
+import { Construct, IConstruct } from 'constructs';
 
 /** S3 key prefixes the agent writes/reads, scoped per tenant. */
 const TRACE_KEY_PREFIX = 'traces';
@@ -41,7 +42,9 @@ export interface AgentSessionRoleProps {
    * the trust surface. Both run the same trusted agent code, which sources the
    * `{user_id, repo, task_id}` tag values from the resolved TaskConfig.
    */
-  readonly assumingRoles: iam.IRole[];
+  readonly assumingRoles?: iam.IRole[];
+  /** Admit deployed backends with admitComputeRole after constructing this role. */
+  readonly deferComputeRoleBinding?: boolean;
 
   /**
    * The four task-scoped DynamoDB tables, all partitioned by `task_id`. The
@@ -64,6 +67,23 @@ export interface AgentSessionRoleProps {
    * prefix.
    */
   readonly attachmentsBucket: s3.IBucket;
+
+  /**
+   * Bedrock models / cross-region inference profiles the agent may invoke
+   * (#215, cost attribution). When provided, each is `grantInvoke`-ed to the
+   * SessionRole — the **same** grant the compute role receives, so the
+   * permission set (including the all-regions foundation-model ARNs a
+   * cross-region profile fans out to) stays in lockstep and a cross-region
+   * route can never AccessDenied. Model inference run by the Claude Code
+   * subprocess is then attributed per `{user_id, repo}` in CUR 2.0 / Cost
+   * Explorer via the session tags this role already carries.
+   *
+   * The compute role keeps its own Bedrock grant: attribution is a billing
+   * control that fails open (the credential helper falls back to compute-role
+   * creds if the assume-role fails), so model invocation never depends on this.
+   * Omit (e.g. isolated construct tests) to skip the Bedrock grant.
+   */
+  readonly invokableModels?: bedrock.IBedrockInvokable[];
 }
 
 /**
@@ -85,9 +105,12 @@ export interface AgentSessionRoleProps {
  * code. Backend-agnostic: the same role serves agents booted under either the
  * AgentCore Runtime execution role or the ECS Fargate task role.
  *
- * Bedrock model invocation and CloudWatch Logs intentionally remain on the
- * compute role (shared, non-tenant access; and keeping `InvokeModel` off the
- * 1-hour-capped chained session avoids breaking long tasks).
+ * CloudWatch Logs remains on the compute role (shared, non-tenant access). The
+ * compute role *also* keeps `InvokeModel`; this role adds a parallel, session-
+ * tagged Bedrock grant (#215) used by the Claude Code subprocess for cost
+ * attribution. Long-task safety on the 1-hour-capped chained session is handled
+ * by Claude Code's `awsCredentialExport` refresh, and the helper falls back to
+ * the compute role if assume fails — so model invocation never breaks.
  */
 export class AgentSessionRole extends Construct {
   /** Actions sufficient for the agent's DynamoDB access. Excludes Scan. */
@@ -104,11 +127,12 @@ export class AgentSessionRole extends Construct {
 
   /** The SessionRole. Assumed by the agent at task startup. */
   public readonly role: iam.Role;
+  private readonly admittedRoles = new Set<iam.IRole>();
 
   constructor(scope: Construct, id: string, props: AgentSessionRoleProps) {
     super(scope, id);
 
-    if (props.assumingRoles.length === 0) {
+    if (!props.assumingRoles?.length && !props.deferComputeRoleBinding) {
       // A SessionRole no principal can assume is dead weight and would
       // synthesize an empty/invalid trust policy. Fail at synth instead.
       throw new Error(
@@ -116,12 +140,22 @@ export class AgentSessionRole extends Construct {
       );
     }
 
-    const [firstAssumingRole] = props.assumingRoles;
+    if (props.assumingRoles?.length && props.deferComputeRoleBinding) {
+      throw new Error('Specify assumingRoles or deferComputeRoleBinding, not both');
+    }
+    this.node.addValidation({ validate: () => this.admittedRoles.size ? [] : ['AgentSessionRole requires an admitted compute role before synthesis'] });
+    const firstAssumingRoleArn = props.assumingRoles?.[0]?.roleArn ?? Lazy.string({
+      produce: () => {
+        const first = this.admittedRoles.values().next().value;
+        if (!first) throw new Error('AgentSessionRole requires an admitted compute role before synthesis');
+        return first.roleArn;
+      },
+    });
 
     // CDK requires assumedBy; additional principals are admitted via
     // admitComputeRole so trust + grant always wire together.
     this.role = new iam.Role(this, 'Role', {
-      assumedBy: new iam.ArnPrincipal(firstAssumingRole.roleArn),
+      assumedBy: new iam.ArnPrincipal(firstAssumingRoleArn),
       description:
         'Per-task scoped credentials for ABCA agent tenant-data access '
         + '(DynamoDB task rows + S3 trace/attachment objects), constrained by '
@@ -191,27 +225,48 @@ export class AgentSessionRole extends Construct {
       }),
     );
 
-    // The object-level prefix conditions above already constrain access to the
-    // session's own tenant prefix; the remaining wildcard is the per-object
-    // suffix (task_id/attachment_id/filename), which is the intended scope.
-    NagSuppressions.addResourceSuppressions(
-      this.role,
-      [
-        {
+    // --- Bedrock model invocation: tagged for cost attribution (#215) ---
+    // Reuse grantInvoke so this role's Bedrock permissions exactly mirror the
+    // compute role's (cross-region profiles fan out to the foundation model in
+    // every routed region — replicating that by hand would risk an AccessDenied
+    // on a cross-region route). Claude Code assumes this role (via its
+    // awsCredentialExport helper) so InvokeModel rides the session's
+    // {user_id, repo, task_id} tags, surfacing per-user/repo Bedrock spend in
+    // CUR 2.0 / Cost Explorer. No PrincipalTag condition: the tags are for
+    // billing attribution, not access scoping, so a condition would add no
+    // isolation and only risk breakage.
+    for (const invokable of props.invokableModels ?? []) {
+      invokable.grantInvoke(this.role);
+    }
+
+    // Model-list overrides can spill these grants into managed policies created
+    // during synthesis. Visit every policy before cdk-nag, including that late
+    // overflow, and allow only the wildcard shapes this construct requires.
+    Aspects.of(this.role).add({
+      visit(node: IConstruct): void {
+        if (!(node instanceof iam.CfnRole || node instanceof iam.CfnPolicy || node instanceof iam.CfnManagedPolicy)) return;
+        NagSuppressions.addResourceSuppressions(node, [{
           id: 'AwsSolutions-IAM5',
           reason:
             'Resource wildcards are the per-object suffix under a tenant-scoped '
             + 'prefix (traces/${aws:PrincipalTag/user_id}/*, '
             + 'attachments/${aws:PrincipalTag/user_id}/*, '
-            + 'artifacts/${aws:PrincipalTag/task_id}/*) and the DynamoDB item '
-            + 'set gated by a dynamodb:LeadingKeys = ${aws:PrincipalTag/task_id} '
-            + 'condition — narrower than the compute role this replaces.',
-        },
-      ],
-      true,
-    );
+            + 'artifacts/${aws:PrincipalTag/task_id}/*). Bedrock grantInvoke uses '
+            + 'InvokeModel* for synchronous/streaming invocation and a region '
+            + 'wildcard for each literal foundation-model ID routed by a '
+            + 'cross-region inference profile, matching the compute role (#215).',
+          appliesTo: [
+            // cdk-nag renders policy variables as <name> in finding IDs.
+            { regex: '/^Resource::[^*?]+/(traces|attachments)/<aws:PrincipalTag/user_id>/\\*$/' },
+            { regex: '/^Resource::[^*?]+/artifacts/<aws:PrincipalTag/task_id>/\\*$/' },
+            'Action::bedrock:InvokeModel*',
+            { regex: '/^Resource::arn:[^*?]+:bedrock:\\*::foundation-model/[^*?]+$/' },
+          ],
+        }]);
+      },
+    }, { priority: AspectPriority.MUTATING });
 
-    for (const computeRole of props.assumingRoles) {
+    for (const computeRole of props.assumingRoles ?? []) {
       this.admitComputeRole(computeRole);
     }
   }
@@ -222,6 +277,8 @@ export class AgentSessionRole extends Construct {
    * `sts:AssumeRole`/`sts:TagSession` on the compute role's identity policy.
    */
   public admitComputeRole(computeRole: iam.IRole): void {
+    if (this.admittedRoles.has(computeRole)) return;
+    this.admittedRoles.add(computeRole);
     this.addTrustForComputeRole(computeRole);
     this.grantAssumeToComputeRole(computeRole);
   }

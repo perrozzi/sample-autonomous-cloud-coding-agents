@@ -20,6 +20,7 @@
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { CliError } from './errors';
 import { CliConfig } from './types';
+import { makeClient } from './ua';
 
 export interface StackOutputEntry {
   readonly key: string;
@@ -39,7 +40,7 @@ export function resolveOperatorRegion(opts: { region?: string }, configuredRegio
 }
 
 async function describeStack(region: string, stackName: string) {
-  const cf = new CloudFormationClient({ region });
+  const cf = makeClient(CloudFormationClient, { region });
   try {
     const result = await cf.send(new DescribeStacksCommand({ StackName: stackName }));
     const stack = result.Stacks?.[0];
@@ -69,8 +70,7 @@ export async function listStackOutputs(region: string, stackName: string): Promi
     .sort((a, b) => a.key.localeCompare(b.key));
 }
 
-/** CloudFormation output keys written by `bgagent configure`. */
-export const CONFIGURE_STACK_OUTPUT_KEYS = ['ApiUrl', 'UserPoolId', 'AppClientId'] as const;
+const REQUIRED_CONFIGURE_OUTPUT_KEYS = ['ApiUrl', 'UserPoolId', 'AppClientId'] as const;
 
 /**
  * Resolve configure fields from stack outputs.
@@ -83,6 +83,7 @@ export async function resolveConfigureBundleFromStack(
   const outputs = await listStackOutputs(region, stackName);
   const byKey = new Map(outputs.map((o) => [o.key, o.value]));
   const apiUrl = byKey.get('ApiUrl');
+  const registryApiUrl = byKey.get('RegistryApiUrl');
   const userPoolId = byKey.get('UserPoolId');
   const appClientId = byKey.get('AppClientId');
   if (!apiUrl || !userPoolId || !appClientId) {
@@ -90,6 +91,9 @@ export async function resolveConfigureBundleFromStack(
   }
   return {
     api_url: apiUrl,
+    // Optional: only present once the registry (#246) is deployed. `bgagent
+    // registry` commands require it; other commands don't.
+    ...(registryApiUrl ? { registry_api_url: registryApiUrl } : {}),
     region,
     user_pool_id: userPoolId,
     client_id: appClientId,
@@ -107,11 +111,29 @@ export async function fetchConfigureBundleFromStack(
   }
   const outputs = await listStackOutputs(region, stackName);
   const byKey = new Map(outputs.map((o) => [o.key, o.value]));
-  const missing = CONFIGURE_STACK_OUTPUT_KEYS.filter((key) => !byKey.get(key));
+  const missing = REQUIRED_CONFIGURE_OUTPUT_KEYS.filter((key) => !byKey.get(key));
   throw new CliError(
     `Stack '${stackName}' is missing configure outputs in ${region}: ${missing.join(', ')}. `
     + 'Deploy the stack or pass --api-url / --user-pool-id / --client-id explicitly.',
   );
+}
+
+/**
+ * Read several CloudFormation stack outputs with one DescribeStacks call.
+ *
+ * The result is keyed by output name, with null for an output the stack does not have.
+ * A command that needs more than one output asks for them together: one
+ * {@link getStackOutput} per key describes the whole stack once per key.
+ */
+export async function getStackOutputs<K extends string>(
+  region: string,
+  stackName: string,
+  outputKeys: readonly K[],
+): Promise<Record<K, string | null>> {
+  const stack = await describeStack(region, stackName);
+  return Object.fromEntries(outputKeys.map(
+    (key) => [key, stack.Outputs?.find((o) => o.OutputKey === key)?.OutputValue ?? null],
+  )) as Record<K, string | null>;
 }
 
 /** Read a single CloudFormation stack output by key. */
@@ -120,6 +142,31 @@ export async function getStackOutput(
   stackName: string,
   outputKey: string,
 ): Promise<string | null> {
-  const stack = await describeStack(region, stackName);
-  return stack.Outputs?.find((o) => o.OutputKey === outputKey)?.OutputValue ?? null;
+  const outputs = await getStackOutputs(region, stackName, [outputKey]);
+  return outputs[outputKey];
+}
+
+/**
+ * Read a single stack output: null when the stack has no such output, or does not exist.
+ *
+ * Where {@link getStackOutput} fails on a missing stack, this takes it as an answer: the
+ * integration commands also run before the stack, or the part of it they ask about, is
+ * deployed. Any other failure (credentials, permissions, region) is rethrown as the SDK
+ * raised it, so that it cannot pass for "not deployed".
+ */
+export async function findStackOutput(region: string, stackName: string, outputKey: string): Promise<string | null> {
+  try {
+    const cfn = makeClient(CloudFormationClient, { region });
+    const result = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
+    const outputs = result.Stacks?.[0]?.Outputs ?? [];
+    const output = outputs.find((o) => o.OutputKey === outputKey);
+    return output?.OutputValue ?? null;
+  } catch (err) {
+    const name = (err as Error)?.name ?? '';
+    const message = (err as Error)?.message ?? '';
+    if (name === 'ValidationError' && /does not exist/i.test(message)) {
+      return null; // "stack does not exist" is the not-deployed-yet contract; auth/other errors rethrow below
+    }
+    throw err;
+  }
 }

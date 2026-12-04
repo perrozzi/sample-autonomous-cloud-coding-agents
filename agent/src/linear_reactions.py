@@ -14,13 +14,14 @@ and the Linear issue id is present in ``channel_metadata``. All network
 errors are logged and swallowed — a transient Linear API failure must
 never fail the task itself (reactions are advisory UX, not load-bearing).
 
-Why a direct GraphQL call instead of MCP: Linear's MCP v1 does not expose
-a reactions tool (confirmed 2026-05-06). Once an MCP ``create_reaction``
-tool ships, this module should be retired in favour of a prompt addendum
-that has the agent call it directly.
+Why a direct GraphQL call: under ADR-016 Linear is 100% deterministic —
+the agent has NO Linear tools and never calls Linear itself. Reactions
+and state transitions are posted by the platform on its own credential
+(here, on the agent tier; the Lambda tier owns the rest). This is the
+permanent design, not a stopgap: there is no future in which the agent
+drives Linear through an MCP tool, so this module is not "awaiting" one.
 
-See: ``agent/src/channel_mcp.py`` for the parallel MCP gate, and
-``~/.claude/plans/linear-mcp-findings.md`` for the locked spec.
+See: ``agent/src/channel_mcp.py`` for why there is no Linear MCP.
 """
 
 from __future__ import annotations
@@ -35,7 +36,9 @@ import requests
 
 from shell import log
 
-#: Linear GraphQL endpoint. The same auth flow the MCP server uses.
+#: Linear GraphQL endpoint. Authenticated with the per-workspace
+#: ``actor=app`` OAuth token (``LINEAR_API_TOKEN``, set by config.py from the
+#: workspace's OAuth bundle) sent as the ``Authorization`` header.
 LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql"
 
 #: Request timeout — reactions are fire-and-forget status UX; never block
@@ -83,6 +86,41 @@ _VIEWER_QUERY = """
 query Viewer { viewer { id } }
 """.strip()
 
+#: Workflow-state mirroring: fetch the issue's current state + its team's full
+#: workflow-state list,
+#: so we can pick the right target state (by type, with a name preference) and
+#: never move the issue BACKWARD along the lifecycle.
+_ISSUE_STATES_QUERY = """
+query IssueStates($id: String!) {
+  issue(id: $id) {
+    state { id name type position }
+    team { states(first: 50) { nodes { id name type position } } }
+  }
+}
+""".strip()
+
+#: Set an issue's workflow state by id.
+_SET_STATE_MUTATION = """
+mutation SetIssueState($id: String!, $stateId: String!) {
+  issueUpdate(id: $id, input: { stateId: $stateId }) { success }
+}
+""".strip()
+
+#: Lifecycle rank by Linear state TYPE (backlog → unstarted → started →
+#: completed/canceled). A move to a strictly higher rank — or a higher
+#: position within the same type — is FORWARD; anything else is a no-op so a
+#: human who already advanced/closed the issue is never demoted. Mirrors the
+#: platform's ``transitionIssueState`` guard so the single-task and
+#: orchestration paths agree.
+_STATE_TYPE_RANK = {
+    "backlog": 0,
+    "triage": 0,
+    "unstarted": 1,
+    "started": 2,
+    "completed": 3,
+    "canceled": 3,
+}
+
 #: Reactions we own and want to clear before a fresh run.
 _BGAGENT_EMOJIS = frozenset({EMOJI_STARTED, EMOJI_SUCCESS, EMOJI_FAILURE})
 
@@ -121,8 +159,28 @@ def _enabled(channel_source: str, channel_metadata: dict[str, str] | None) -> st
     return channel_metadata.get("linear_issue_id") or None
 
 
-def _graphql(query: str, variables: dict[str, Any]) -> dict[str, Any] | None:
+def _is_agent_session(channel_metadata: dict[str, str] | None) -> bool:
+    """Whether the task was started from a native Linear agent session.
+
+    A session shows the run's state itself (ADR-018 Phase 2), so the 👀/✅/❌
+    issue reactions would only repeat it and notify the issue's subscribers a
+    second time. Workflow-state transitions still apply: the session does not
+    move the issue.
+    """
+    return bool(channel_metadata and channel_metadata.get("linear_agent_session_id"))
+
+
+def _masked(text: str, token: str) -> str:
+    """``text`` with ``token``, when one was handed to the call, replaced by ``***``.
+    ``shell.log`` only knows the tokens that are in the environment."""
+    return text.replace(token, "***") if token else text
+
+
+def _graphql(query: str, variables: dict[str, Any], token: str = "") -> dict[str, Any] | None:
     """POST a GraphQL query. Return parsed data on success, None on any failure.
+
+    The request is authenticated with ``token`` when one is given, and with
+    ``LINEAR_API_TOKEN`` of the environment otherwise.
 
     Swallows network / auth / schema errors with a WARN log — reactions are
     advisory and never gate the pipeline. After
@@ -138,8 +196,8 @@ def _graphql(query: str, variables: dict[str, Any]) -> dict[str, Any] | None:
         log("DEBUG", "linear_reactions: auth circuit still open; short-circuiting call")
         return None
 
-    token = os.environ.get("LINEAR_API_TOKEN", "")
-    if not token:
+    authorization = token or os.environ.get("LINEAR_API_TOKEN", "")
+    if not authorization:
         log("WARN", "linear_reactions: LINEAR_API_TOKEN not set; skipping reaction")
         return None
 
@@ -148,13 +206,13 @@ def _graphql(query: str, variables: dict[str, Any]) -> dict[str, Any] | None:
             LINEAR_GRAPHQL_URL,
             json={"query": query, "variables": variables},
             headers={
-                "Authorization": token,
+                "Authorization": authorization,
                 "Content-Type": "application/json",
             },
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
     except requests.RequestException as e:
-        log("WARN", f"linear_reactions: request failed ({type(e).__name__}): {e}")
+        log("WARN", _masked(f"linear_reactions: request failed ({type(e).__name__}): {e}", token))
         # nosemgrep: py-silent-success-masking -- Linear reactions are best-effort on network blips
         return None
 
@@ -188,15 +246,25 @@ def _graphql(query: str, variables: dict[str, Any]) -> dict[str, Any] | None:
     with _auth_state_lock:
         _consecutive_auth_failures = 0
 
-    body = resp.json() if resp.content else {}
+    # A 200 whose body is not a JSON object (a proxy's HTML page, ``null``, a list)
+    # is one more failure of an advisory call. Raised out of here, the parse error
+    # or the ``.get`` below leaves the pipeline hook and the task is written FAILED.
+    try:
+        body = resp.json() if resp.content else {}
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        log("WARN", "linear_reactions: HTTP 200 from Linear without a JSON object in the body")
+        return None
+
     if body.get("errors"):
-        log("WARN", f"linear_reactions: GraphQL errors: {body['errors']}")
+        log("WARN", _masked(f"linear_reactions: GraphQL errors: {body['errors']}", token))
         return None
 
     return body.get("data") or {}
 
 
-def _get_viewer_id() -> str | None:
+def _get_viewer_id(token: str) -> str | None:
     """Return the API-token owner's user id, cached for the container lifetime.
 
     Used by ``_sweep_stale_reactions`` to scope deletes to bgagent-owned
@@ -206,7 +274,7 @@ def _get_viewer_id() -> str | None:
     global _viewer_id_cache
     if _viewer_id_cache:
         return _viewer_id_cache
-    data = _graphql(_VIEWER_QUERY, {})
+    data = _graphql(_VIEWER_QUERY, {}, token=token)
     if not data:
         return None
     viewer_id = (data.get("viewer") or {}).get("id")
@@ -216,7 +284,63 @@ def _get_viewer_id() -> str | None:
     return None
 
 
-def _sweep_stale_reactions_safe(issue_id: str, exclude_id: str | None = None) -> None:
+def _transition_issue_state(issue_id: str, target_type: str, preferred_names: list[str]) -> None:
+    """Move the issue to a workflow state of ``target_type``, forward-only.
+
+    A plain single task (a direct ``abca`` label) previously left the issue in
+    Backlog for its whole run — only orchestration parents got a state change (via the
+    epic panel). This is the missing single-task equivalent: on start move to
+    'started' (preferring "In Progress"), on clean finish to 'started' (preferring
+    "In Review") — the same targets the orchestration panel uses.
+
+    Forward-only via ``_STATE_TYPE_RANK`` (+ position within a type): never demote
+    an issue a human already advanced or closed. Best-effort — every failure is a
+    logged no-op (state mirroring is advisory UX, like the reaction).
+    """
+    data = _graphql(_ISSUE_STATES_QUERY, {"id": issue_id})
+    if not data:
+        return
+    issue = data.get("issue") or {}
+    states = ((issue.get("team") or {}).get("states") or {}).get("nodes") or []
+    if not states:
+        log("WARN", f"linear_reactions: no team states for issue {issue_id}; skipping transition")
+        return
+
+    of_type = [s for s in states if s.get("type") == target_type]
+    if not of_type:
+        log("DEBUG", f"linear_reactions: no '{target_type}' state on the team; skipping transition")
+        return
+    target = None
+    lowered = [n.lower() for n in preferred_names]
+    for name in lowered:
+        target = next((s for s in of_type if (s.get("name") or "").lower() == name), None)
+        if target:
+            break
+    if target is None:
+        target = min(of_type, key=lambda s: s.get("position", 0))
+
+    current = issue.get("state") or {}
+    if current.get("id") == target.get("id"):
+        return  # already there — idempotent no-op
+    cur_rank = _STATE_TYPE_RANK.get(current.get("type", ""), 0)
+    tgt_rank = _STATE_TYPE_RANK.get(target.get("type", ""), 0)
+    backward = cur_rank > tgt_rank or (
+        cur_rank == tgt_rank and current.get("position", 0) >= target.get("position", 0)
+    )
+    if backward:
+        log(
+            "TASK",
+            f"linear_reactions: skipping backward state move "
+            f"{current.get('name')!r} → {target.get('name')!r}",
+        )
+        return
+
+    result = _graphql(_SET_STATE_MUTATION, {"id": issue_id, "stateId": target["id"]})
+    if result is not None:
+        log("TASK", f"linear_reactions: issue {issue_id} → {target.get('name')!r}")
+
+
+def _sweep_stale_reactions_safe(issue_id: str, token: str, exclude_id: str | None = None) -> None:
     """Top-level wrapper for the sweep daemon thread.
 
     Catches everything so an unexpected ``TypeError`` / ``AttributeError``
@@ -225,15 +349,15 @@ def _sweep_stale_reactions_safe(issue_id: str, exclude_id: str | None = None) ->
     environments.
     """
     try:
-        _sweep_stale_reactions(issue_id, exclude_id=exclude_id)
+        _sweep_stale_reactions(issue_id, token, exclude_id=exclude_id)
     except Exception as e:
         log(
             "ERROR",
-            f"linear_reactions: sweep thread crashed ({type(e).__name__}): {e}",
+            _masked(f"linear_reactions: sweep thread crashed ({type(e).__name__}): {e}", token),
         )
 
 
-def _sweep_stale_reactions(issue_id: str, exclude_id: str | None = None) -> None:
+def _sweep_stale_reactions(issue_id: str, token: str, exclude_id: str | None = None) -> None:
     """Delete bgagent-owned 👀/✅/❌ reactions on the issue.
 
     Called from ``react_task_started`` *after* the new 👀 is posted, so
@@ -251,14 +375,14 @@ def _sweep_stale_reactions(issue_id: str, exclude_id: str | None = None) -> None
     and never gates the pipeline.
     """
     sweep_start = time.monotonic()
-    viewer_id = _get_viewer_id()
+    viewer_id = _get_viewer_id(token)
     if not viewer_id:
         log("WARN", "linear_reactions: skipping sweep — could not resolve viewer id")
         return
 
     viewer_ms = int((time.monotonic() - sweep_start) * 1000)
     reactions_start = time.monotonic()
-    data = _graphql(_ISSUE_REACTIONS_QUERY, {"issueId": issue_id})
+    data = _graphql(_ISSUE_REACTIONS_QUERY, {"issueId": issue_id}, token=token)
     reactions_ms = int((time.monotonic() - reactions_start) * 1000)
     if not data:
         log(
@@ -286,7 +410,7 @@ def _sweep_stale_reactions(issue_id: str, exclude_id: str | None = None) -> None
         if exclude_id is not None and rid == exclude_id:
             # The 👀 we just posted — skip, it's the new marker.
             continue
-        if _graphql(_DELETE_MUTATION, {"id": rid}) is not None:
+        if _graphql(_DELETE_MUTATION, {"id": rid}, token=token) is not None:
             deletes += 1
     deletes_ms = int((time.monotonic() - deletes_start) * 1000)
     total_ms = int((time.monotonic() - sweep_start) * 1000)
@@ -300,6 +424,7 @@ def _sweep_stale_reactions(issue_id: str, exclude_id: str | None = None) -> None
 def react_task_started(
     channel_source: str,
     channel_metadata: dict[str, str] | None,
+    transition_state: bool = False,
 ) -> str | None:
     """Post 👀 on the Linear issue. Return the reaction id (or None on failure/no-op).
 
@@ -315,6 +440,10 @@ def react_task_started(
     """
     issue_id = _enabled(channel_source, channel_metadata)
     if not issue_id:
+        return None
+    if _is_agent_session(channel_metadata):
+        if transition_state:
+            _transition_issue_state(issue_id, "started", ["In Progress"])
         return None
     log("TASK", f"linear_reactions: react_task_started ENTER issue_id={issue_id}")
     started_at = time.monotonic()
@@ -343,14 +472,22 @@ def react_task_started(
     # pipeline doesn't block on Linear API latency. Daemon=True so the
     # thread doesn't keep the container alive past the agent's terminal
     # status. The sweep filters out the just-posted reaction id so it
-    # never deletes itself.
+    # never deletes itself. It is handed the token because it can still be
+    # running when ``run_task`` ends and restores the environment.
     threading.Thread(
         target=_sweep_stale_reactions_safe,
-        args=(issue_id,),
+        args=(issue_id, os.environ.get("LINEAR_API_TOKEN", "")),
         kwargs={"exclude_id": rid},
         daemon=True,
         name="linear-reactions-sweep",
     ).start()
+
+    # Workflow-state transition: a writeable single task moves the issue
+    # Backlog → In Progress, so it
+    # doesn't sit in Backlog for the whole run. Off for read-only/planning tasks
+    # (pr-review) — the orchestration panel owns the parent state.
+    if transition_state:
+        _transition_issue_state(issue_id, "started", ["In Progress"])
 
     log(
         "TASK",
@@ -365,14 +502,24 @@ def react_task_finished(
     channel_metadata: dict[str, str] | None,
     success: bool,
     started_reaction_id: str | None = None,
+    transition_state: bool = False,
 ) -> None:
     """Delete the 👀 (if we have its id) and post ✅/❌ as a replacement."""
     issue_id = _enabled(channel_source, channel_metadata)
     if not issue_id:
         return
-    if started_reaction_id:
-        _graphql(_DELETE_MUTATION, {"id": started_reaction_id})
-    _graphql(
-        _CREATE_MUTATION,
-        {"issueId": issue_id, "emoji": EMOJI_SUCCESS if success else EMOJI_FAILURE},
-    )
+    if not _is_agent_session(channel_metadata):
+        if started_reaction_id:
+            _graphql(_DELETE_MUTATION, {"id": started_reaction_id})
+        _graphql(
+            _CREATE_MUTATION,
+            {"issueId": issue_id, "emoji": EMOJI_SUCCESS if success else EMOJI_FAILURE},
+        )
+    # Workflow-state transition: on a clean finish, a writeable single task
+    # moves the issue to
+    # In Review (work done, awaiting human merge) — the same target the
+    # orchestration panel uses on clean completion. On failure, leave the
+    # state as-is (In Progress); the ❌ reaction conveys the outcome, and the
+    # user can reply to retry. Off for read-only/planning tasks.
+    if transition_state and success:
+        _transition_issue_state(issue_id, "started", ["In Review"])

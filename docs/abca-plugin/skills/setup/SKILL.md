@@ -44,62 +44,64 @@ Run these steps in order, verifying each:
 2. `mise install` — Install tool versions
 3. `corepack enable && corepack prepare yarn@1.22.22 --activate` — Enable Yarn
 4. Verify: `node --version` (should be v22.x), `yarn --version` (should be 1.22.x)
-5. `export MISE_EXPERIMENTAL=1` — Required for namespaced tasks
-6. `mise run install` — Install all workspace dependencies
-7. `mise run build` — Full monorepo build (agent quality + CDK + CLI + docs)
+5. `mise run install` — Install all workspace dependencies
+6. `mise run build` — Full monorepo build (agent quality + CDK, CLI, web and docs builds + Jira Forge app tests + drift and file-hygiene checks)
 
-If `mise run install` fails with "yarn: command not found", Corepack wasn't activated. If `prek install` fails about `core.hooksPath`, another hook manager owns hooks — suggest `git config --unset-all core.hooksPath`.
+Common Phase 2 snags to pre-empt (don't let these read as a broken environment):
+- "yarn: command not found" → Corepack wasn't activated (step 3).
+- `prek install` fails about `core.hooksPath` → another hook manager owns hooks; suggest `git config --unset-all core.hooksPath`.
+- Node, Yarn, AND CDK all "not found" at once → expected before `mise install` finishes; mise provisions them.
+- `mise install` fails Node on GPG verification (headless/EC2, no gpg-agent) → `mise settings set node.gpg_verify false` (still checksum-verified), retry.
+- "config not trusted" for `~/.config/mise/config.toml` → run `mise trust` on the user-global config too, not just the project one.
+- In a non-interactive/spawned shell, `mise` may not be on `PATH` → use `~/.local/bin/mise` or `mise exec --`.
 
-## Phase 3: One-Time AWS Setup
+## Phase 3: Host Setup (build architecture)
 
-On a fresh AWS account, X-Ray needs a CloudWatch Logs resource policy before it can write spans. Run both commands — the first creates the policy, the second sets the destination:
+The agent image is built for **linux/arm64** (AgentCore runs on Graviton). On an **x86_64** build host this is the most common first-deploy blocker — the image build dies with `exec /bin/sh: exec format error`. Register QEMU emulation:
 
 ```bash
-ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-aws logs put-resource-policy \
-  --policy-name xray-spans-policy \
-  --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"XRaySpansAccess\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"xray.amazonaws.com\"},\"Action\":[\"logs:PutLogEvents\",\"logs:CreateLogGroup\",\"logs:CreateLogStream\"],\"Resource\":[\"arn:aws:logs:*:${ACCOUNT_ID}:log-group:aws/spans\",\"arn:aws:logs:*:${ACCOUNT_ID}:log-group:aws/spans:*\"]}]}"
-aws xray update-trace-segment-destination --destination CloudWatchLogs
+docker run --privileged --rm tonistiigi/binfmt --install arm64
 ```
 
-These must be run once per AWS account before first deployment. If the `put-resource-policy` step is skipped, the `update-trace-segment-destination` command fails with `AccessDeniedException`.
+The registration does not survive a reboot: it is kernel state (`binfmt_misc`), not saved on disk, and stopping and starting a cloud dev box is a reboot. Run the command again whenever the host has restarted (repeating it is harmless), and tell the user, so that an `exec format error` on a host that deployed before is no surprise.
+
+If `docker run --privileged` is blocked (security-managed hosts), or the user would rather not register again after every reboot, deploy from a **native arm64 host** (Graviton EC2 / Apple Silicon) instead. On Apple Silicon / arm64 hosts, skip this phase.
+
+**X-Ray tracing is OPTIONAL — do not gate deployment on it.** The stack ships with X-Ray→CloudWatch-Logs export disabled (`tracingEnabled` in `agent.ts`), so it deploys and runs fully without any X-Ray setup. Do NOT run `aws xray update-trace-segment-destination` as a prerequisite — on a security-managed AWS Org account an SCP can make that call fail with `AccessDeniedException` no matter what, dead-ending the user on a step the platform doesn't use. Mention tracing only as an opt-in extra.
 
 ## Phase 4: First Deployment
 
-Guide through:
+Deploy with `bgagent setup`, not `mise //cdk:deploy`. Setup chooses the minimal deployment profile, checks Region support, installs ABCA's least-privilege CDK bootstrap when the account has none, reviews `cdk diff`, refuses to delete data without a typed confirmation, and points the CLI at the new stack. A bare `mise //cdk:deploy` skips all of that and deploys every optional feature.
 
-1. `mise //cdk:bootstrap` — Bootstrap CDK (if not already done for this account/region)
-2. `mise //cdk:deploy` — Deploy the stack (~9.5 minutes)
-3. Retrieve stack outputs:
+1. Ask the user (AskUserQuestion) for:
+   - the AWS Region;
+   - optional features: none (recommended for a first deployment) or any of `slack`, `linear`, `jira`, `deployPreviewScreenshots`, `agentRegistry`, `toolGateway`;
+   - compute: `agentcore` (recommended), `ecs` or `agentcore,ecs`.
+2. Confirm the account with `aws sts get-caller-identity` and show it to the user before deploying.
+3. Run setup from `cli/`. Your shell has no terminal, so pass `--features` and `--yes`. Deploying takes about 10 minutes; run it in the background and report progress from the log under `~/.bgagent/logs/<stack>/`.
    ```bash
-   aws cloudformation describe-stacks --stack-name backgroundagent-dev \
-     --query 'Stacks[0].Outputs' --output table
+   cd cli
+   node lib/bin/bgagent.js setup --region <region> --features none --compute agentcore --yes
    ```
-4. Store the GitHub PAT in Secrets Manager using the `GitHubTokenSecretArn` output
-5. Create a Cognito user (self-signup is disabled):
-   ```bash
-   aws cognito-idp admin-create-user --user-pool-id $USER_POOL_ID \
-     --username user@example.com --temporary-password 'TempPass123!@#'
-   aws cognito-idp admin-set-user-password --user-pool-id $USER_POOL_ID \
-     --username user@example.com --password 'YourPermanentPass123!@#' --permanent
-   ```
+   - Use `--features none` for the minimal profile, or a comma-separated list.
+   - **Never pass `--accept-data-loss`.** If setup refuses because the change would delete state-bearing resources, stop. Tell the user what it would remove and ask them to run `node lib/bin/bgagent.js setup` themselves in a terminal, where they confirm by typing the stack name.
+   - If the deploy rolls back and the stack lands in `ROLLBACK_COMPLETE`, it can't be updated: `mise //cdk:destroy`, then run setup again. Teardown can stall in `DELETE_FAILED` while AgentCore's service-managed (Hyperplane) ENIs are reclaimed, with no fixed delay (it can take hours): do not promise a wait time, and handle it as the Destroy Workflow of the `deploy` skill describes. Never use `--deletion-mode FORCE_DELETE_STACK`, and never retain stuck VPC resources on your own initiative (orphans the VPC; VPCs are quota-capped per Region).
+4. Setup prints next steps. Follow them in order, from `cli/`:
+   - store the GitHub PAT: `node lib/bin/bgagent.js github set-token --region <region>` (interactive, so ask the user to run it, or use `aws secretsmanager put-secret-value` on the `GitHubTokenSecretArn` output);
+   - create a user: `node lib/bin/bgagent.js admin invite-user <email> --region <region>` (the password is in `~/.bgagent/invites/<email>.txt`);
+   - sign in: `node lib/bin/bgagent.js login --username <email>`;
+   - onboard a repository: `node lib/bin/bgagent.js repo onboard <owner/repo> --region <region>` (see the `onboard-repo` skill).
+
+For a stack other than `backgroundagent-dev`, add `--stack-name <name>` to each command. ABCA's bootstrap only deploys `backgroundagent-dev` and `backgroundagent-dev-<suffix>`.
 
 ## Phase 5: Smoke Test
 
-1. Authenticate and get a JWT token
-2. Test the API: `curl -s -H "Authorization: $TOKEN" $API_URL/tasks`
-3. Configure the CLI:
-   ```bash
-   mise //cli:build
-   node cli/lib/bin/bgagent.js configure \
-     --api-url $API_URL --region $REGION \
-     --user-pool-id $USER_POOL_ID --client-id $APP_CLIENT_ID
-   node cli/lib/bin/bgagent.js login --username user@example.com
-   ```
+1. `node lib/bin/bgagent.js platform doctor --region <region>` from `cli/`: checks the API, Cognito, GitHub token, Bedrock model access and onboarded repositories.
+2. `node lib/bin/bgagent.js list` should return an empty task list.
 
 ## Completion
 
 After all phases pass, summarize:
 - Stack outputs (API URL, User Pool ID, etc.)
-- Next steps: onboard a repository (use the `onboard-repo` skill)
+- Next steps: submit a first task (use the `submit-task` skill)
 - Point to the Quick Start: https://aws-samples.github.io/sample-autonomous-cloud-coding-agents/getting-started/quick-start/

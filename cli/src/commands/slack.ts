@@ -17,16 +17,17 @@
  *  SOFTWARE.
  */
 
-import { execSync } from 'child_process';
-import * as fs from 'fs';
-import * as path from 'path';
-import * as readline from 'readline';
-import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { PutSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import { GetCommand, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { Command } from 'commander';
 import { ApiClient } from '../api-client';
 import { loadConfig } from '../config';
+import { featureNotDeployedError } from '../deployment-profile';
+import { requireDeployedFeature } from '../feature-guard';
 import { formatJson } from '../format';
+import { promptLine, promptSecret } from '../prompt-secret';
+import { findStackOutput } from '../stack-outputs';
+import { makeClient, makeDocClient } from '../ua';
 
 export function makeSlackCommand(): Command {
   const slack = new Command('slack')
@@ -63,36 +64,16 @@ export function makeSlackCommand(): Command {
 
         // Step 1: Fetch the manifest JSON from stack outputs.
         console.log('Fetching Slack App manifest from stack outputs...\n');
-        let manifestJson = await getStackOutput(region, opts.stackName, 'SlackAppManifestJson');
+        const manifestJson = await findStackOutput(region, opts.stackName, 'SlackAppManifestJson');
 
-        if (!manifestJson) {
-          console.log('Stack has not been deployed yet.');
-          const shouldDeploy = await promptConfirm('Deploy now? (y/n) ');
-          if (shouldDeploy) {
-            console.log('\nDeploying stack (this may take a few minutes)...\n');
-            try {
-              const repoRoot = findRepoRoot();
-              console.log(`Deploying from ${repoRoot}\n`);
-              execSync('MISE_EXPERIMENTAL=1 mise run //cdk:deploy', {
-                cwd: repoRoot,
-                stdio: 'inherit',
-              });
-              console.log('');
-              manifestJson = await getStackOutput(region, opts.stackName, 'SlackAppManifestJson');
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              console.error(`\nDeploy failed: ${msg}`);
-              process.exit(1);
-            }
-          }
-        }
+        // Deploying happens through `bgagent setup`, which shows the diff and
+        // guards data loss; a bare deploy here would follow whatever the profile says.
+        if (!manifestJson) throw featureNotDeployedError('slack', opts.stackName);
 
         if (manifestJson) {
           const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(manifestJson).replace(/%2F/g, '/')}`;
           console.log('Open this URL to create your Slack App (all settings pre-filled):');
           console.log(`  ${createUrl}\n`);
-        } else {
-          console.log('Create the app manually at https://api.slack.com/apps\n');
         }
 
         // Step 2: Fetch secret ARNs from stack outputs (CDK creates the placeholders).
@@ -151,7 +132,116 @@ export function makeSlackCommand(): Command {
       }),
   );
 
-  return slack;
+  slack.addCommand(
+    new Command('onboard-channel')
+      .description('Set a default GitHub repo for a Slack channel, so members can @mention without typing the repo (admin IAM required)')
+      .argument('<channel-id>', 'Slack channel ID (e.g. C0123ABCD — right-click the channel → "Copy link" → the last path segment)')
+      .requiredOption('--repo <owner/repo>', 'GitHub repository this channel should default to')
+      .option('--team-id <id>', 'Slack workspace/team ID (auto-resolved if exactly one workspace is installed)')
+      .option('--region <region>', 'AWS region (defaults to configured region)')
+      .option('--stack-name <name>', 'CloudFormation stack name', 'backgroundagent-dev')
+      .action(async (channelId: string, opts) => {
+        const config = loadConfig();
+        const region = opts.region || config.region;
+
+        const tableName = await findStackOutput(region, opts.stackName, 'SlackChannelMappingTableName');
+        if (!tableName) {
+          console.error('Could not find SlackChannelMappingTableName in stack outputs. Deploy the stack first.');
+          process.exit(1);
+        }
+
+        if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(opts.repo)) {
+          console.error(`Invalid --repo value: ${opts.repo}. Expected owner/repo.`);
+          process.exit(1);
+        }
+
+        // Slack channel IDs start with C (public), G (private/group), or D (DM).
+        if (!/^[CGD][A-Z0-9]+$/.test(channelId)) {
+          console.error(`Invalid channel ID: ${channelId}. Expected a Slack channel ID like C0123ABCD.`);
+          console.error('Right-click the channel in Slack → "Copy link" → the last path segment is the channel ID.');
+          process.exit(1);
+        }
+
+        // The mapping key is composite ({team_id}#{channel_id}) so it stays unique
+        // across workspaces. Resolve the team_id from the installation table when
+        // the operator didn't pass one — the common single-workspace case needs
+        // no flag; multi-workspace deployments must disambiguate with --team-id.
+        const installationTable = await findStackOutput(region, opts.stackName, 'SlackInstallationTableName');
+        const teamId = await resolveSlackTeamId(region, installationTable, opts.teamId);
+
+        const now = new Date().toISOString();
+        const ddb = makeDocClient({ region });
+        const key = { channel_id: `${teamId}#${channelId}` };
+        // The put replaces the row, so read the date the channel was first
+        // mapped and write it back. A read that fails stops the command:
+        // taking the row for new would date the mapping from today.
+        const existing = await ddb.send(new GetCommand({
+          TableName: tableName,
+          Key: key,
+          ConsistentRead: true,
+        }));
+        await ddb.send(new PutCommand({
+          TableName: tableName,
+          Item: {
+            ...key,
+            repo: opts.repo,
+            status: 'active',
+            onboarded_at: existing.Item?.onboarded_at ?? now,
+            updated_at: now,
+          },
+        }));
+
+        console.log(`✓ Mapped Slack channel ${channelId} → ${opts.repo}`);
+        console.log(`  Workspace: ${teamId}`);
+        console.log('');
+        console.log('Members of this channel can now @mention the bot without naming the repo:');
+        console.log(`  @Shoof fix the login bug   →   runs against ${opts.repo}`);
+      }),
+  );
+
+  return requireDeployedFeature(slack, 'slack');
+}
+
+/**
+ * Resolve the Slack team (workspace) ID for an admin command.
+ *
+ * Prefers an explicit `--team-id`. Otherwise scans the installation table for
+ * active installations: if exactly one exists, uses it; if several exist, the
+ * deployment is multi-workspace and the operator must pass `--team-id`.
+ */
+export async function resolveSlackTeamId(
+  region: string,
+  installationTable: string | null,
+  explicitTeamId: string | undefined,
+): Promise<string> {
+  if (explicitTeamId) return explicitTeamId;
+
+  if (!installationTable) {
+    console.error('Could not auto-resolve the Slack workspace (SlackInstallationTableName not found). Pass --team-id.');
+    process.exit(1);
+  }
+
+  const ddb = makeDocClient({ region });
+  const result = await ddb.send(new ScanCommand({
+    TableName: installationTable,
+    FilterExpression: '#s = :active',
+    ExpressionAttributeNames: { '#s': 'status' },
+    ExpressionAttributeValues: { ':active': 'active' },
+  }));
+  const teamIds = (result.Items ?? []).map((item) => item.team_id as string).filter(Boolean);
+
+  if (teamIds.length === 0) {
+    console.error('No active Slack workspace installations found. Install the app first (bgagent slack setup), or pass --team-id.');
+    process.exit(1);
+  }
+  if (teamIds.length > 1) {
+    console.error('Multiple Slack workspaces are installed. Re-run with --team-id <id> to pick one:');
+    for (const id of teamIds) {
+      console.error(`  ${id}`);
+    }
+    process.exit(1);
+  }
+  return teamIds[0];
 }
 
 // ─── Shared credential logic ─────────────────────────────────────────────────
@@ -163,9 +253,9 @@ interface SecretArns {
 }
 
 async function fetchSecretArns(region: string, stackName: string): Promise<SecretArns> {
-  const signingSecretArn = await getStackOutput(region, stackName, 'SlackSigningSecretArn');
-  const clientSecretArn = await getStackOutput(region, stackName, 'SlackClientSecretArn');
-  const clientIdSecretArn = await getStackOutput(region, stackName, 'SlackClientIdSecretArn');
+  const signingSecretArn = await findStackOutput(region, stackName, 'SlackSigningSecretArn');
+  const clientSecretArn = await findStackOutput(region, stackName, 'SlackClientSecretArn');
+  const clientIdSecretArn = await findStackOutput(region, stackName, 'SlackClientIdSecretArn');
 
   if (!signingSecretArn || !clientSecretArn || !clientIdSecretArn) {
     console.error('Could not find Slack secret ARNs in stack outputs. Deploy the stack first.');
@@ -181,7 +271,7 @@ async function promptAndStoreCredentials(region: string, arns: SecretArns): Prom
 
     const signingSecret = await promptSecret('Signing Secret: ');
     const clientSecret = await promptSecret('Client Secret:  ');
-    const clientId = await promptVisible('Client ID:      ');
+    const clientId = await promptLine('Client ID');
 
     if (!signingSecret || !clientSecret || !clientId) {
       console.error('\n✗ All three values are required. Try again.\n');
@@ -208,7 +298,7 @@ async function promptAndStoreCredentials(region: string, arns: SecretArns): Prom
 
     // Store in Secrets Manager.
     console.log('');
-    const sm = new SecretsManagerClient({ region });
+    const sm = makeClient(SecretsManagerClient, { region });
 
     const secrets = [
       { id: arns.signingSecretArn, value: signingSecret, label: 'signing secret' },
@@ -229,137 +319,5 @@ async function promptAndStoreCredentials(region: string, arns: SecretArns): Prom
     console.log('  - Signing Secret: when @Shoof receives its first message\n');
 
     return clientId;
-  }
-}
-
-// ─── Prompts ─────────────────────────────────────────────────────────────────
-
-function promptSecret(label: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stderr,
-      terminal: false,
-    });
-
-    process.stderr.write(label);
-
-    if (process.stdin.isTTY) {
-      process.stdin.setRawMode(true);
-      process.stdin.resume();
-
-      let value = '';
-
-      const onData = (chunk: Buffer) => {
-        const str = chunk.toString();
-        for (const char of str) {
-          if (char === '\n' || char === '\r') {
-            cleanup();
-            process.stderr.write('\n');
-            resolve(value.trim());
-            return;
-          } else if (char === '\u0003') {
-            cleanup();
-            process.stderr.write('\n');
-            reject(new Error('Cancelled.'));
-            return;
-          } else if (char === '\u007f' || char === '\b') {
-            if (value.length > 0) {
-              value = value.slice(0, -1);
-              process.stderr.write('\b \b');
-            }
-          } else {
-            value += char;
-            process.stderr.write('*');
-          }
-        }
-      };
-
-      const cleanup = () => {
-        process.stdin.removeListener('data', onData);
-        process.stdin.setRawMode(false);
-        process.stdin.pause();
-        rl.close();
-      };
-
-      process.stdin.on('data', onData);
-    } else {
-      rl.once('line', (line) => {
-        rl.close();
-        resolve(line.trim());
-      });
-      rl.once('close', () => reject(new Error('No input provided.')));
-    }
-  });
-}
-
-function promptConfirm(label: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stderr,
-    });
-    rl.question(label, (answer) => {
-      rl.close();
-      resolve(answer.trim().toLowerCase().startsWith('y'));
-    });
-  });
-}
-
-function promptVisible(label: string): Promise<string> {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stderr,
-    });
-
-    rl.question(label, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
-}
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function findRepoRoot(): string {
-  const startDirs = [
-    process.cwd(),
-    path.resolve(__dirname, '..', '..', '..'),
-  ];
-
-  for (const start of startDirs) {
-    let dir = start;
-    while (true) {
-      if (fs.existsSync(path.join(dir, 'mise.toml')) && fs.existsSync(path.join(dir, 'cdk', 'cdk.json'))) {
-        return dir;
-      }
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  }
-
-  throw new Error('Could not find project root. Run this command from the repository directory.');
-}
-
-async function getStackOutput(region: string, stackName: string, outputKey: string): Promise<string | null> {
-  try {
-    const cfn = new CloudFormationClient({ region });
-    const result = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
-    const outputs = result.Stacks?.[0]?.Outputs ?? [];
-    const output = outputs.find((o) => o.OutputKey === outputKey);
-    return output?.OutputValue ?? null;
-  } catch (err) {
-    // Only swallow the "stack does not exist" case — that's the "not deployed yet"
-    // path callers expect as null. Auth failures (ExpiredToken,
-    // UnauthorizedOperation, AccessDenied, etc.) must surface so users see the
-    // real error instead of a misleading "stack not deployed" message.
-    const name = (err as Error)?.name ?? '';
-    const message = (err as Error)?.message ?? '';
-    if (name === 'ValidationError' && /does not exist/i.test(message)) {
-      return null; // nosemgrep: ts-silent-success-masking -- "stack does not exist" is the not-deployed-yet contract; auth/other errors rethrow below
-    }
-    throw err;
   }
 }

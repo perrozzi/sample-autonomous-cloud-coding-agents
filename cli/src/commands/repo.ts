@@ -18,7 +18,9 @@
  */
 
 import { Command } from 'commander';
+import { assertComputeSubstrateDeployed, defaultComputeType } from '../compute-substrate';
 import { CliError } from '../errors';
+import { assertModelIdUsable } from '../model-id';
 import { DEFAULT_STACK_NAME, redactSecretArn, resolveOperatorContext } from '../operator-context';
 import {
   buildRepoShowLines,
@@ -32,7 +34,7 @@ import {
 } from '../repo-lookup';
 import { offboardRepo, onboardRepo } from '../repo-onboard';
 import { buildRepoOnboardNotes } from '../repo-onboard-notes';
-import { getStackOutput } from '../stack-outputs';
+import { getStackOutput, getStackOutputs } from '../stack-outputs';
 
 /**
  * Redact the per-repo secret ARN before a `RepoConfigRow` is serialized to JSON.
@@ -114,7 +116,23 @@ export function makeRepoCommand(): Command {
       .action(async (repoId: string, opts) => {
         assertRepoFormat(repoId);
         const { region, stackName } = resolveOperatorContext(opts);
-        const tableName = await getStackOutput(region, stackName, 'RepoTableName');
+        const {
+          RepoTableName: tableName,
+          GitHubTokenSecretArn: platformTokenArn,
+          RuntimeArn: runtimeArn,
+          ComputeSubstrate: computeSubstrate,
+          ComputeDeploymentMode: computeDeploymentMode,
+          ComputeTypes: computeTypes,
+          BedrockGeoRegion: bedrockGeoRegion,
+        } = await getStackOutputs(region, stackName, [
+          'RepoTableName',
+          'GitHubTokenSecretArn',
+          'RuntimeArn',
+          'ComputeSubstrate',
+          'ComputeDeploymentMode',
+          'ComputeTypes',
+          'BedrockGeoRegion',
+        ]);
         if (!tableName) {
           throw new CliError(
             `Stack '${stackName}' is missing output 'RepoTableName'. Re-deploy the CDK stack.`,
@@ -122,13 +140,11 @@ export function makeRepoCommand(): Command {
         }
 
         const config = await loadRepoConfig(region, tableName, repoId);
-        const [platformTokenArn, runtimeArn] = await Promise.all([
-          getStackOutput(region, stackName, 'GitHubTokenSecretArn'),
-          getStackOutput(region, stackName, 'RuntimeArn'),
-        ]);
         const display = formatRepoConfigForDisplay(config, {
           githubTokenSecretArn: platformTokenArn,
           runtimeArn,
+          bedrockGeoRegion,
+          deployment: { stackName, computeSubstrate, computeDeploymentMode, computeTypes },
         });
 
         if (opts.output === 'json') {
@@ -152,7 +168,7 @@ export function makeRepoCommand(): Command {
       .argument('<owner/repo>', 'Repository identifier')
       .option('--region <region>', 'AWS region (defaults to configured region or AWS_REGION)')
       .option('--stack-name <name>', 'CloudFormation stack name', DEFAULT_STACK_NAME)
-      .option('--compute-type <type>', 'Compute substrate: agentcore or ecs')
+      .option('--compute-type <type>', 'Compute substrate: agentcore, ecs, or lambda-microvm')
       .option('--runtime-arn <arn>', 'Override AgentCore runtime ARN (agentcore only)')
       .option('--model <model-id>', 'Foundation model ID override')
       .option('--token-secret-arn <arn>', 'Per-repo GitHub token Secrets Manager ARN')
@@ -161,26 +177,67 @@ export function makeRepoCommand(): Command {
       .option('--output <format>', 'Output format: text or json', 'text')
       .action(async (repoId: string, opts) => {
         assertRepoFormat(repoId);
-        if (opts.computeType && opts.computeType !== 'agentcore' && opts.computeType !== 'ecs') {
-          throw new CliError("--compute-type must be 'agentcore' or 'ecs'.");
+        if (opts.computeType
+          && opts.computeType !== 'agentcore'
+          && opts.computeType !== 'ecs'
+          && opts.computeType !== 'lambda-microvm') {
+          throw new CliError("--compute-type must be 'agentcore', 'ecs', or 'lambda-microvm'.");
         }
 
         const { region, stackName } = resolveOperatorContext(opts);
-        const [tableName, platformRuntimeArn, platformGithubTokenSecretArn] = await Promise.all([
-          getStackOutput(region, stackName, 'RepoTableName'),
-          getStackOutput(region, stackName, 'RuntimeArn'),
-          getStackOutput(region, stackName, 'GitHubTokenSecretArn'),
+        const {
+          RepoTableName: tableName,
+          RuntimeArn: platformRuntimeArn,
+          GitHubTokenSecretArn: platformGithubTokenSecretArn,
+          ComputeSubstrate: computeSubstrate,
+          BedrockGeoRegion: deployedGeo,
+          BedrockModelIds: grantedModelIds,
+          ComputeDeploymentMode: computeDeploymentMode,
+          ComputeTypes: computeTypes,
+        } = await getStackOutputs(region, stackName, [
+          'RepoTableName',
+          'RuntimeArn',
+          'GitHubTokenSecretArn',
+          'ComputeSubstrate',
+          'BedrockGeoRegion',
+          'BedrockModelIds',
+          'ComputeDeploymentMode',
+          'ComputeTypes',
         ]);
         if (!tableName) {
           throw new CliError(
             `Stack '${stackName}' is missing output 'RepoTableName'. Re-deploy the CDK stack.`,
           );
         }
+        const deployment = { stackName, computeSubstrate, computeDeploymentMode, computeTypes };
+        // Check explicit input early; onboardRepo also checks any stored override.
+        assertComputeSubstrateDeployed({ ...deployment, computeType: opts.computeType });
+
+        // Same reasoning as the substrate gate above: reuse an output already
+        // fetched, and fail here rather than let a task die at turn 0 with an
+        // AccessDenied that names nothing.
+        //
+        // Trimmed HERE, not just inside the guard: validating a trimmed copy while
+        // writing the raw value means a trailing space passes the check and lands in
+        // the RepoTable, where it matches no real profile id. The granted set is
+        // trimmed for the same reason — `resolveBedrockModelIds` validates
+        // `trim().length` but stores the entry untrimmed, so an untrimmed grant would
+        // make the exact-match check falsely reject a model it just listed.
+        const modelId = opts.model?.trim() || undefined;
+        assertModelIdUsable({
+          modelId,
+          deployedGeo,
+          stackName,
+          ...(grantedModelIds && {
+            grantedBareIds: grantedModelIds.split(',').map((m) => m.trim()).filter(Boolean),
+          }),
+        });
 
         const config = await onboardRepo(region, tableName, repoId, {
           computeType: opts.computeType,
+          deployment,
           runtimeArn: opts.runtimeArn,
-          modelId: opts.model,
+          modelId,
           githubTokenSecretArn: opts.tokenSecretArn,
           maxTurns: opts.maxTurns,
           pollIntervalMs: opts.pollInterval,
@@ -189,6 +246,7 @@ export function makeRepoCommand(): Command {
           config,
           platformRuntimeArn,
           platformGithubTokenSecretArn,
+          defaultComputeType: defaultComputeType(deployment),
         });
 
         if (opts.output === 'json') {

@@ -18,7 +18,6 @@
  */
 
 import {
-  adminCreateUser,
   adminDeleteUser,
   adminInviteUser,
   adminResetPassword,
@@ -262,51 +261,45 @@ describe('listCognitoUsers', () => {
   });
 });
 
-describe('adminCreateUser', () => {
+describe('adminInviteUser (#238 — temporary password, first-login rotation)', () => {
   beforeEach(() => {
     cognitoSend.mockReset();
   });
 
-  test('maps UsernameExistsException to CliError', async () => {
-    const err = new Error('exists');
-    err.name = 'UsernameExistsException';
-    cognitoSend.mockRejectedValueOnce(err);
-    const client = { send: cognitoSend } as never;
+  test('creates the user with a TEMPORARY password and never sets a permanent one', async () => {
+    cognitoSend.mockResolvedValueOnce({});
 
-    await expect(adminCreateUser(client, 'pool', 'a@b.com', 'pwd'))
-      .rejects.toThrow(/already exists/);
-  });
-});
-
-describe('adminInviteUser', () => {
-  beforeEach(() => {
-    cognitoSend.mockReset();
-  });
-
-  test('creates user then sets permanent password', async () => {
-    cognitoSend
-      .mockResolvedValueOnce({})
-      .mockResolvedValueOnce({ Users: [{ Username: 'a@b.com' }] })
-      .mockResolvedValueOnce({});
     await adminInviteUser(
       { region: 'us-east-1', userPoolId: 'pool', configureBundle: null },
       'a@b.com',
       'SecretPass123!',
     );
-    expect(cognitoSend).toHaveBeenCalledTimes(3);
+
+    // Exactly one call: AdminCreateUser. No AdminSetUserPassword (which would
+    // promote to a permanent password and skip the first-login challenge).
+    expect(cognitoSend).toHaveBeenCalledTimes(1);
+    const input = cognitoSend.mock.calls[0][0].input;
+    expect(input).toEqual(expect.objectContaining({
+      UserPoolId: 'pool',
+      Username: 'a@b.com',
+      TemporaryPassword: 'SecretPass123!',
+      MessageAction: 'SUPPRESS',
+    }));
+    // Guard against a regression that re-introduces a permanent password.
+    expect(input).not.toHaveProperty('Permanent');
   });
 
-  test('surfaces half-created user when password set fails', async () => {
-    cognitoSend
-      .mockResolvedValueOnce({})
-      .mockResolvedValueOnce({ Users: [{ Username: 'a@b.com' }] })
-      .mockRejectedValueOnce(Object.assign(new Error('policy'), { name: 'InvalidPasswordException' }));
+  test('propagates UsernameExistsException as a CliError', async () => {
+    cognitoSend.mockRejectedValueOnce(
+      Object.assign(new Error('exists'), { name: 'UsernameExistsException' }),
+    );
 
     await expect(adminInviteUser(
       { region: 'us-east-1', userPoolId: 'pool', configureBundle: null },
       'a@b.com',
-      'weak',
-    )).rejects.toThrow(/FORCE_CHANGE_PASSWORD/);
+      'SecretPass123!',
+    )).rejects.toThrow(/already exists/);
+    expect(cognitoSend).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -364,8 +357,15 @@ describe('adminResetPassword', () => {
       'NewPass123!',
     );
     expect(cognitoSend).toHaveBeenCalledTimes(2);
+    expect(cognitoSend.mock.calls[0][0].input).toEqual(expect.objectContaining({
+      UserPoolId: 'pool',
+      Filter: 'email = "a@b.com"',
+    }));
     expect(cognitoSend.mock.calls[1][0].input).toEqual(expect.objectContaining({
+      UserPoolId: 'pool',
       Username: 'uuid-a',
+      Password: 'NewPass123!',
+      Permanent: true,
     }));
   });
 

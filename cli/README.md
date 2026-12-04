@@ -1,18 +1,16 @@
-# @backgroundagent/cli
+# bgagent CLI
 
 Command-line interface for the ABCA platform. Submit coding tasks, monitor their status, and manage results — all through the deployed REST API with Cognito authentication.
 
 ## Installation
 
-```bash
-npm install -g @backgroundagent/cli
-```
-
-Or run directly from the monorepo:
+The CLI is not published to npm: its package (`@abca/cli`) is private. Build it in the monorepo (`mise run install`, then `mise //cli:build`) and run it from there:
 
 ```bash
 node cli/lib/bin/bgagent.js
 ```
+
+The examples below write `bgagent` for that command.
 
 ## Quick start
 
@@ -61,6 +59,8 @@ bgagent configure \
 
 First-time configure needs all four core fields. The easiest paths are `--stack-name backgroundagent-dev --region …` (same outputs as `bgagent platform outputs`) or `--from-bundle` after `admin invite-user`. Individual flags override stack-derived values.
 
+Pointing the CLI at another user pool removes the cached login (`~/.bgagent/credentials.json`): its tokens belong to the previous deployment. Run `bgagent login` again.
+
 ### `bgagent login`
 
 Authenticate with Cognito and cache tokens locally.
@@ -72,6 +72,18 @@ bgagent login \
 ```
 
 Tokens are saved to `~/.bgagent/credentials.json` (mode 0600). The CLI automatically refreshes expired tokens using the cached refresh token.
+
+**First login (invited users):** `admin invite-user` issues a *temporary* password, so your first login is a rotation. Cognito returns a `NEW_PASSWORD_REQUIRED` challenge and the CLI prompts you to set (and confirm) a permanent password, which replaces the admin-shared temp one. Run it interactively — **omit `--password`** so the CLI can prompt; passing `--password` (or piping on a non-TTY) skips the rotation prompt and fails with a clear "log in interactively" error rather than hanging. Temporary passwords also expire after a few days; if yours has lapsed the login reports that and asks the admin to re-run `invite-user`.
+
+### `bgagent change-password`
+
+Rotate the signed-in user's Cognito password (requires an active `bgagent login` session).
+
+```
+bgagent change-password
+```
+
+Prompts for your current password, then the new password twice (masked). Cognito enforces the pool's password policy on the new value — by default minimum 12 characters with an upper, lower, digit, and symbol. No flags: the current-password prompt doubles as verification, and the username is read from your cached session so you never retype your email.
 
 ### `bgagent submit`
 
@@ -93,7 +105,7 @@ At least one of `--issue` or `--task` is required.
 
 The repository must be onboarded to the platform via a `Blueprint` CDK construct. If the repo is not onboarded, the API returns a `REPO_NOT_ONBOARDED` error.
 
-When `--wait` is used, the CLI polls until the task reaches a terminal status (COMPLETED, FAILED, CANCELLED, TIMED_OUT) and exits with code 0 for COMPLETED or 1 otherwise.
+When `--wait` is used, the CLI polls until the task reaches a terminal status (COMPLETED, FAILED, CANCELLED, TIMED_OUT) and exits with code 0 for COMPLETED or 1 otherwise. If the CLI stops waiting before that (the API keeps failing, or the maximum wait is reached), it exits with code 2: the task may still be running.
 
 ### `bgagent list`
 
@@ -106,6 +118,31 @@ bgagent list \
   --limit <n>                 Maximum results to return
   --output <text|json>        Output format (default: text)
 ```
+
+The `HEARTBEAT` column is the age of the agent's last in-guest liveness beat, so `is anything still alive?` can be answered across tasks rather than one `bgagent status` at a time. The agent beats every 45 s on the `agentcore` and `lambda-microvm` backends, so anything much past that on a `RUNNING` task means the agent is hung. It shows `—` for terminal tasks (the last beat is noise next to a final status), and on `ecs`, where the agent runs the pipeline directly instead of serving HTTP and so beats only once at start.
+
+### `bgagent budget status --me`
+
+Show the logged-in user's personal monthly estimated spend and administrator-configured limit:
+
+```
+bgagent budget status --me [--output text|json]
+```
+
+This path uses Cognito authentication and requires no operator AWS credentials. It is read-only, does not expose team budgets, and reports personal spend even when no personal limit is configured.
+
+### `bgagent stats`
+
+Show the scoreboard of your own finished tasks: how the work you handed to agents turned into verified and merged pull requests, what it took of your attention and money, and whether it stayed inside the rules.
+
+```
+bgagent stats \
+  --range <7d|30d>             Period the scoreboard covers (default: 30d)
+  --repo <owner/repo>          Count the tasks of one repository only
+  --output <text|json>         Output format (default: text)
+```
+
+The numbers are those of the console's Scoreboard page, under its four headings, each with the counts it rests on and, where the page compares, the number of the period before; a number with nothing to compute it from shows `-` and the reason. `--output json` prints the response of `GET /v1/tasks?view=scoreboard`. What each number counts and leaves out: [Factory scoreboard](../docs/design/OBSERVABILITY.md#factory-scoreboard). The command's limits: [Reading your scoreboard (stats)](../docs/guides/USER_GUIDE.md#reading-your-scoreboard-stats).
 
 ### `bgagent status <task-id>`
 
@@ -139,6 +176,8 @@ bgagent events <task-id> \
 ### `bgagent webhook create`
 
 Create a new webhook integration. The HMAC secret is displayed once at creation time — store it securely.
+
+The output also shows the webhook URL (`webhook_url` in JSON output): the endpoint to enter in the external system. It belongs to the API deployment, not to the webhook, so it is the same for every webhook and there is no need to fetch it again.
 
 ```
 bgagent webhook create \
@@ -177,6 +216,34 @@ Shared flags:
 | `--region <region>` | AWS region (defaults to `bgagent configure` region or `AWS_REGION`) |
 | `--stack-name <name>` | CloudFormation stack name (default: `backgroundagent-dev`) |
 
+### `bgagent setup`
+
+Choose optional features, validate them against the target Region, and deploy from your ABCA checkout ([deployment profiles](../docs/guides/DEPLOYMENT_GUIDE.md#deployment-profiles)):
+
+```
+bgagent setup [--region <region>] [--stack-name <name>] [--repo-root <dir>]
+bgagent setup --features slack,jira --yes          # non-interactive
+bgagent setup --compute agentcore,ecs --features none --yes   # new install on both backends
+bgagent setup --features none --no-deploy          # write abca.deployment.json only
+bgagent setup -c networkTopology=split             # extra CDK context for diff and deploy (repeatable)
+```
+
+It first confirms the AWS account your credentials resolve to and lets you update an existing deployment or create a new one (named by you). For a new installation it then asks where agents run (AgentCore, ECS, or both), and prepares the account (CDK bootstrap) if needed. It then asks y/n per feature, shows a review screen, summarizes the changes, asks to deploy, and then shows live per-component progress and the result (complete, or the failed component and its cause). Raw CDK output is written to `~/.bgagent/logs/<stack>/setup-changes.log` and `setup-deploy.log`. New stacks default to the governed minimal profile. Existing stacks preselect their deployed features. Before writing `abca.deployment.json`, the wizard shows `cdk diff` and asks for confirmation. Deleting, replacing or orphaning state-bearing resources needs the stack name typed back, or `--yes --accept-data-loss` when non-interactive. The same applies when `--no-deploy` removes a stateful feature. Cancelling exits with code 130 and leaves the repository unchanged. After deploying, it configures the CLI from the stack outputs. Features: `slack`, `linear`, `jira`, `deployPreviewScreenshots`, `agentRegistry`, `toolGateway`. A feature or compute backend the Region does not support fails with the supported Regions, before the diff.
+
+Commands for a feature the stack omits (for example `bgagent slack setup`) fail and point back to `bgagent setup`.
+
+### `bgagent budget status|set`
+
+Inspect or configure recurring monthly user/team USD limits with operator AWS credentials:
+
+```
+bgagent budget status [--user <email-or-id> | --team <cognito-group>] [--output text|json]
+bgagent budget set (--user <email-or-id> | --team <cognito-group>) \
+  --monthly-usd <amount> [--hard-stop]
+```
+
+`set` replaces the scope's recurring limit. Omitting `--hard-stop` keeps admission open after 100% while retaining 80%/100% alerts. Team scopes are existing Cognito groups; the command does not create groups or manage membership.
+
 ### `bgagent platform outputs`
 
 Print CloudFormation stack outputs (`ApiUrl`, `UserPoolId`, `AppClientId`, `GitHubTokenSecretArn`, etc.).
@@ -209,7 +276,7 @@ bgagent repo list \
 
 ### `bgagent repo show <owner/repo>`
 
-Show full `RepoConfig` for a repository. Secret ARNs are redacted. When no per-blueprint token is configured, the output shows that the repo uses the **platform default** GitHub PAT (`GitHubTokenSecretArn`), not an empty/missing token.
+Show full `RepoConfig` for a repository. Secret ARNs are redacted. When no per-blueprint token is configured, the output shows that the repo uses the **platform default** GitHub PAT (`GitHubTokenSecretArn`), not an empty/missing token. When no per-blueprint model is configured, the **platform default** model is shown as this deployment invokes it: with the geography of the stack's `BedrockGeoRegion` output (`us.anthropic.…` on a stack deployed with `-c bedrockGeoRegion=us`). A stack that predates that output shows the shipped `global.` profile.
 
 ```
 bgagent repo show owner/repo \
@@ -252,7 +319,7 @@ bgagent runtime status \
 
 ### `bgagent ops stuck-tasks`
 
-List tasks in `SUBMITTED`, `HYDRATING`, or `AWAITING_APPROVAL` older than the stranded-task reconciler thresholds (defaults: 1200s / 7200s). Text output includes Cognito email plus username UUID.
+List tasks that have been in `SUBMITTED`, `HYDRATING`, or `AWAITING_APPROVAL` longer than the stranded-task reconciler thresholds (defaults: 1200s / 7200s). Text output includes Cognito email plus username UUID. `AGE(s)` / `age_seconds` is the time in the current status; rows are listed oldest-created first.
 
 ```
 bgagent ops stuck-tasks \
@@ -267,7 +334,7 @@ Compare `UserConcurrencyTable` counters with live active task counts per user. R
 
 ```
 bgagent ops concurrency \
-  --limit <n>                 Per-user limit (default: 3) \
+  --limit <n>                 Per-user limit (default: 10) \
   --output <text|json>
 ```
 
@@ -302,6 +369,42 @@ With no flags, writes to the platform default `GitHubTokenSecretArn` stack outpu
 
 Configure the preview-deploy screenshot pipeline webhook. See [Deploy preview screenshots guide](../docs/guides/DEPLOY_PREVIEW_SCREENSHOTS_GUIDE.md).
 
+### `bgagent jira app-template` / `setup` / `update-webhook-secret` / `app-setup` / `map` / `invite-user` / `link`
+
+Manage the Jira Cloud integration. `setup` authorizes a tenant via OAuth (3LO) for inbound reads and human lookup. `update-webhook-secret` rotates the admin-console webhook secret in both required Secrets Manager locations without repeating OAuth. `app-setup` verifies and stores the signed Forge proxy used for outbound comments and transitions as the dedicated `bgagent` app actor. `map` routes a Jira project to a GitHub repo; the two-step `invite-user` → `link` handshake links a teammate's Jira identity to their platform user. See the [Jira setup guide](../docs/guides/JIRA_SETUP_GUIDE.md) for Forge deployment, secret handling, permissions, and the full walkthrough.
+
+```
+bgagent jira app-template
+
+bgagent jira setup \
+  --region <region> \
+  --stack-name <stack-name>
+
+bgagent jira update-webhook-secret <cloud-id> \
+  --region <region> \
+  --stack-name <stack-name>
+
+bgagent jira app-setup <cloud-id> \
+  --proxy-url https://<installation>.webtrigger.atlassian.app/public/<id> \
+  --region <region> \
+  --stack-name <stack-name>
+
+bgagent jira map <cloud-id> <PROJECT-KEY> \
+  --repo owner/repo \
+  --region <region> \
+  --stack-name <stack-name>
+
+bgagent jira invite-user <cloud-id> <account-id-or-email> \
+  --region <region>            AWS region (defaults to configured region) \
+  --stack-name <name>          CloudFormation stack name (default: backgroundagent-dev)
+
+bgagent jira link <code>
+```
+
+All Jira admin commands default to `backgroundagent-dev`; pass `--stack-name` for every custom stack. `app-setup` prompts for `BGAGENT_PROXY_SECRET` so the value stays out of shell history and refuses to save unless the Forge identity probe returns `accountType=app` from the expected Jira site.
+
+`invite-user` resolves the teammate's Jira identity through the tenant OAuth token, then writes a `pending#<code>` row (24h TTL) and prints the `bgagent jira link <code>` the teammate runs from their own machine. The teammate previews the Jira identity before confirming, so a wrong pick can be aborted rather than misattributed. If the identity is already linked, the command warns but still issues the code.
+
 ### `bgagent admin invite-user` / `list-users` / `delete-user` / `reset-password`
 
 Manage Cognito users with operator AWS credentials (`cognito-idp:Admin*` on the deployment user pool). Works **before** `bgagent configure` when `--stack-name` is passed (reads `UserPoolId` from CloudFormation).
@@ -309,7 +412,7 @@ Manage Cognito users with operator AWS credentials (`cognito-idp:Admin*` on the 
 ```
 bgagent admin invite-user <email> \
   --stack-name backgroundagent-dev \
-  --password <pwd>              # optional; auto-generated if omitted
+  --password <pwd>              # optional temporary password; auto-generated if omitted
 
 bgagent admin list-users \
   --output <text|json>
@@ -320,29 +423,29 @@ bgagent admin reset-password <email> \
   --password <pwd>              # optional; auto-generated if omitted
 ```
 
-`invite-user` creates the user, sets a permanent password, and writes credentials plus an optional configure bundle to `~/.bgagent/invites/<email>.txt` (mode 0600). Replaces Quick Start Step 5 raw `aws cognito-idp` commands.
+`invite-user` creates the user with a *temporary* password (rotated on the teammate's first login via `bgagent login`) and writes credentials plus an optional configure bundle to `~/.bgagent/invites/<email>.txt` (mode 0600). The temp password stops being valid once they set their own, so the admin-shared string never becomes a standing credential. `reset-password` instead sets a *permanent* password for an existing user (no first-login rotation). Replaces Quick Start Step 5 raw `aws cognito-idp` commands.
 
 ## Output formats
 
 **Text mode** (default) prints human-readable output:
 - `status` and `submit` show a key-value detail view
-- `list` shows an aligned table (TASK ID, STATUS, REPO, CREATED, DESCRIPTION)
+- `list` shows an aligned table (TASK ID, STATUS, REPO, CREATED, HEARTBEAT, DESCRIPTION)
 - `events` shows a timeline (TIMESTAMP, EVENT TYPE, METADATA)
-- `webhook create` shows webhook details and the one-time HMAC secret
+- `webhook create` shows webhook details, the URL to post tasks to, and the one-time HMAC secret
 - `webhook list` shows an aligned table (WEBHOOK ID, NAME, STATUS, CREATED)
 - `webhook revoke` shows the revoked webhook details
 
 For failed tasks, the error display is structured when a classification is available:
 
 ```
-Error:       [CONCURRENCY] Concurrency limit reached
-             The maximum number of concurrent tasks for this user has been reached.
-  Remedy:    Wait for an active task to complete, cancel a running task, or ask an admin to increase the limit.
-  Retryable: yes
-  Detail:    User concurrency limit reached
+Error:       [AUTH] Repository not found or inaccessible
+             The GitHub token cannot access the target repository. It may not exist or the token lacks visibility.
+  Remedy:    Check that the repository name is correct and the configured PAT has access to it.
+  Retryable: no
+  Detail:    Pre-flight check failed: REPO_NOT_FOUND_OR_NO_ACCESS — GitHub API returned HTTP 404 for acme/widgets
 ```
 
-The classifier covers 9 error categories: `auth`, `network`, `concurrency`, `compute`, `agent`, `guardrail`, `config`, `timeout`, and `unknown`. When no classification is available, the raw error message is shown.
+The classifier covers 10 error categories: `auth`, `network`, `concurrency`, `compute`, `agent`, `guardrail`, `config`, `timeout`, `blocked`, and `unknown`. When no classification is available, the raw error message is shown.
 
 **JSON mode** (`--output json`) prints the raw API response as pretty-printed JSON, suitable for piping to `jq` or other tools.
 

@@ -18,8 +18,9 @@
  */
 
 import * as path from 'path';
-import { ArnFormat, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { ArnFormat, Duration, Fn, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
@@ -48,8 +49,15 @@ const API_HANDLER_TIMEOUT_SECONDS = 15;
 
 /**
  * Confirm-uploads Lambda timeout (seconds). Downloads + screens up to
- * five attachments (Guardrail image scan, PDF text extraction) in one
+ * ten attachments (Guardrail image scan, PDF text extraction) in one
  * invocation, so it gets a much larger budget than the standard handlers.
+ *
+ * After a gateway timeout `bgagent submit` waits before it confirms again,
+ * and derives that wait from this value (`CONFIRM_MAX_POLLS` in
+ * `cli/src/commands/submit.ts`: this long, less the gateway's 29 s, plus room
+ * for a cold start). Change the two together: with a longer timeout here and
+ * the same wait there, the second confirmation can run beside the first and
+ * screen every upload again.
  */
 const CONFIRM_UPLOADS_TIMEOUT_SECONDS = 180;
 
@@ -61,6 +69,29 @@ const SCREENING_HANDLER_MEMORY_MB = 512;
 
 /** Memory for confirm-uploads / webhook-create attachment path (MB). */
 const HEAVY_ATTACHMENT_HANDLER_MEMORY_MB = 1024;
+
+/** Webhook routes that bypass the body-size rule; each is HMAC-verified in its Lambda. */
+const LARGE_BODY_WEBHOOK_PATHS = ['/v1/linear/webhook', '/v1/jira/webhook', '/v1/github/webhook'] as const;
+export type LargeBodyWebhookPath = typeof LARGE_BODY_WEBHOOK_PATHS[number];
+
+/** Metric (and rule) name of the count rule for XSS matches let through on signed webhook routes. */
+const SIGNED_WEBHOOK_XSS_METRIC = 'SignedWebhookXssCounted';
+
+/** XSS-shaped bodies per hour on the signed webhook routes that raise the alarm. */
+const SIGNED_WEBHOOK_XSS_ALARM_PER_HOUR = 20;
+
+const uriPathMatch = (positionalConstraint: 'STARTS_WITH' | 'EXACTLY', searchString: string) => ({
+  byteMatchStatement: {
+    fieldToMatch: { uriPath: {} },
+    positionalConstraint,
+    searchString,
+    textTransformations: [{ priority: 0, type: 'NONE' }],
+  },
+});
+
+/** WAF rejects one-element OR/AND statements, so a single match is used directly. */
+const anyOf = (statements: object[]) => statements.length === 1 ? statements[0] : { orStatement: { statements } };
+const allOf = (statements: object[]) => statements.length === 1 ? statements[0] : { andStatement: { statements } };
 
 /**
  * Properties for TaskApi construct.
@@ -116,10 +147,34 @@ export interface TaskApiProps {
   readonly webhookTable?: dynamodb.ITable;
 
   /**
+   * The DynamoDB platform API key table. When provided, API key management
+   * endpoints are created and the webhook management endpoints accept an API
+   * key (with `webhooks:manage`) in addition to a Cognito JWT.
+   */
+  readonly apiKeyTable?: dynamodb.ITable;
+
+  /**
+   * Number of days to retain revoked API key records before DynamoDB TTL
+   * deletes them.
+   * @default 30
+   */
+  readonly apiKeyRetentionDays?: number;
+
+  /**
    * ARN of the orchestrator Lambda alias. When set, the create-task handler
    * async-invokes the orchestrator after writing the task record.
    */
   readonly orchestratorFunctionArn?: string;
+
+  /**
+   * Maximum concurrent tasks per user (#441). Threaded to the get-task
+   * handler so the queue-wait ETA heuristic agrees with the
+   * orchestrator's admission cap, and to the confirm-uploads handler,
+   * which admits against it. Must match
+   * ``TaskOrchestrator.maxConcurrentTasksPerUser``.
+   * @default 10
+   */
+  readonly maxConcurrentTasksPerUser?: number;
 
   /**
    * API Gateway stage name.
@@ -176,6 +231,27 @@ export interface TaskApiProps {
   readonly ecsClusterArn?: string;
 
   /**
+   * IAM resource ARN of the MicroVM image this deployment provisioned (ADR-021
+   * sub-decision 4). When provided, cancel gets TerminateMicrovm and the approval
+   * decision handlers get GetMicrovm/ResumeMicrovm, scoped to that one image.
+   *
+   * An ARN rather than an on/off boolean so the grant is exactly scoped. `TaskApi`
+   * is constructed before `LambdaMicrovmCompute` (the cancel Lambda's ARN is
+   * needed earlier), so the stack passes a `Lazy.string` that resolves after the
+   * image exists — the same cycle-breaking pattern `agentCoreStopSessionRuntimeArn`
+   * uses for the AgentCore runtime ARN.
+   *
+   * Absent ⇒ no grant. That is the correct behaviour in the "backend enabled but
+   * no image configured yet" bootstrap state too: with no image there can be no
+   * MicroVM-backed task to cancel.
+   *
+   * No matching env var: `cancel-task.ts` reads the `microvmId` from the task
+   * row's `compute_metadata` and — unlike the AgentCore path — never falls back
+   * to a stack-level identifier.
+   */
+  readonly lambdaMicrovmImageArn?: string;
+
+  /**
    * S3 bucket for task attachments. When provided, the create-task Lambda
    * gets PutObject/DeleteObject grants and the bucket name as env var.
    */
@@ -186,6 +262,109 @@ export interface TaskApiProps {
    * Required when attachmentsBucket is provided.
    */
   readonly userConcurrencyTable?: dynamodb.ITable;
+
+  /**
+   * Monthly user/team budget configuration and spend table. When provided,
+   * task creation resolves Cognito groups and enforces hard-stop budgets.
+   */
+  readonly budgetTable?: dynamodb.ITable;
+
+  /**
+   * Deployed webhook routes whose payloads exceed CRS SizeRestrictions_BODY
+   * (#836). Only these are exempted, so an omitted integration leaves no WAF
+   * exemption behind. @default every large-body webhook (legacy topology)
+   */
+  readonly largeBodyWebhookPaths?: readonly LargeBodyWebhookPath[];
+}
+
+/**
+ * WAF rules for the HMAC-signed webhook routes (#1063). Their bodies carry user-written
+ * issue and PR text, and a Linear agent session opened by an @-mention adds XML-like
+ * `promptContext` (`<issue identifier=…>`), so CrossSiteScripting_BODY blocked them with a
+ * 403 before the receiver ran and the task or session never started. Here that rule (and
+ * SizeRestrictions_BODY: payloads > 8 KB) only counts. That is safe on these routes alone:
+ * each receiver verifies the signature over the raw body before it dispatches the event
+ * (Linear and Jira first read the tenant id from the body to choose the signing secret),
+ * and nothing renders a webhook body as HTML. Every other rule of the set still blocks, every other
+ * route still blocks XSS, and the priority-4 rate limit still applies. The second rule
+ * counts the XSS matches let through under their own metric, which signedWebhookXssAlarm
+ * watches (a counted rule inside a managed group has no metric of its own).
+ * @param paths - the deployed signed webhook routes.
+ * @returns the rules, or none when no webhook route is deployed.
+ */
+function signedWebhookRules(paths: readonly string[]): wafv2.CfnWebACL.RuleProperty[] {
+  if (paths.length === 0) return [];
+  return [
+    {
+      name: 'AWSManagedRulesCommonRuleSet-SignedWebhooks',
+      priority: 5,
+      overrideAction: { none: {} },
+      statement: {
+        managedRuleGroupStatement: {
+          vendorName: 'AWS',
+          name: 'AWSManagedRulesCommonRuleSet',
+          // WAF rejects `excludedRules` alongside `ruleActionOverrides`, and an excluded
+          // rule is a count override, so both rules are overrides here.
+          ruleActionOverrides: [
+            { name: 'SizeRestrictions_BODY', actionToUse: { count: {} } },
+            { name: 'CrossSiteScripting_BODY', actionToUse: { count: {} } },
+          ],
+          scopeDownStatement: anyOf(paths.map(webhookPath => uriPathMatch('EXACTLY', webhookPath))),
+        },
+      },
+      visibilityConfig: {
+        cloudWatchMetricsEnabled: true,
+        metricName: 'CommonRuleSetSignedWebhooks',
+        sampledRequestsEnabled: true,
+      },
+    },
+    {
+      name: SIGNED_WEBHOOK_XSS_METRIC,
+      priority: 6,
+      action: { count: {} },
+      statement: {
+        labelMatchStatement: { scope: 'LABEL', key: 'awswaf:managed:aws:core-rule-set:CrossSiteScripting_Body' },
+      },
+      visibilityConfig: {
+        cloudWatchMetricsEnabled: true,
+        metricName: SIGNED_WEBHOOK_XSS_METRIC,
+        sampledRequestsEnabled: true,
+      },
+    },
+  ];
+}
+
+/**
+ * The alarm on XSS-shaped bodies let through on the signed webhook routes. One now and
+ * then is expected (issue text with HTML, a session's prompt context); a sustained run is
+ * worth a look.
+ * @param scope - the construct to create the alarm in.
+ * @param webAcl - the web ACL whose count rule the alarm reads.
+ * @param paths - the deployed signed webhook routes.
+ * @returns the alarm, or undefined when no webhook route is deployed.
+ */
+function signedWebhookXssAlarm(scope: Construct, webAcl: wafv2.CfnWebACL, paths: readonly string[]): cloudwatch.Alarm | undefined {
+  if (paths.length === 0) return undefined;
+  return new cloudwatch.Alarm(scope, 'SignedWebhookXssCountedAlarm', {
+    metric: new cloudwatch.Metric({
+      namespace: 'AWS/WAFV2',
+      metricName: 'CountedRequests',
+      // The ACL's Ref is `name|id|scope`. WAF dimensions its metrics by the web ACL's
+      // name (here generated, e.g. `TaskApiWebAcl28D7DCC9-…`), not its visibilityConfig
+      // metric name: observed on a deployed stack, where every CountedRequests series
+      // carries the name and none carries `TaskApiWebAcl`.
+      dimensionsMap: { WebACL: Fn.select(0, Fn.split('|', webAcl.ref)), Rule: SIGNED_WEBHOOK_XSS_METRIC, Region: Stack.of(scope).region },
+      statistic: 'Sum',
+      period: Duration.hours(1),
+    }),
+    threshold: SIGNED_WEBHOOK_XSS_ALARM_PER_HOUR,
+    evaluationPeriods: 1,
+    comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+    treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    alarmDescription: 'Many XSS-shaped bodies reached a signed webhook route (Linear, Jira, GitHub) in an hour. '
+      + 'The WAF counts rather than blocks them there (each receiver verifies the HMAC first); check the '
+      + `WAF sampled requests for rule ${SIGNED_WEBHOOK_XSS_METRIC}.`,
+  });
 }
 
 /**
@@ -195,13 +374,17 @@ export interface TaskApiProps {
  * Exposes endpoints:
  * - POST   /tasks                → createTask (Cognito)
  * - GET    /tasks                → listTasks (Cognito)
+ * - GET    /tasks?view=budget    → personal monthly budget status (Cognito)
  * - GET    /tasks/{task_id}      → getTask (Cognito)
  * - DELETE /tasks/{task_id}      → cancelTask (Cognito)
  * - GET    /tasks/{task_id}/events → getTaskEvents (Cognito)
- * - POST   /webhooks             → createWebhook (Cognito)
- * - GET    /webhooks             → listWebhooks (Cognito)
- * - DELETE /webhooks/{webhook_id} → deleteWebhook (Cognito)
+ * - POST   /webhooks             → createWebhook (Cognito, or JWT/API-key when apiKeyTable set)
+ * - GET    /webhooks             → listWebhooks (Cognito, or JWT/API-key when apiKeyTable set)
+ * - DELETE /webhooks/{webhook_id} → deleteWebhook (Cognito, or JWT/API-key when apiKeyTable set)
  * - POST   /webhooks/tasks       → webhookCreateTask (REQUEST authorizer)
+ * - POST   /api-keys             → createApiKey (Cognito)
+ * - GET    /api-keys             → listApiKeys (Cognito)
+ * - DELETE /api-keys/{key_id}    → deleteApiKey (Cognito)
  */
 export class TaskApi extends Construct {
   /**
@@ -224,6 +407,14 @@ export class TaskApi extends Construct {
    */
   public readonly appClientId: string;
 
+  /**
+   * Raised when many XSS-shaped bodies reach the signed webhook routes, where
+   * the WAF counts rather than blocks them. Undefined when no webhook route is
+   * deployed.
+   */
+  public readonly webhookXssCountedAlarm?: cloudwatch.Alarm;
+
+  // eslint-disable-next-line complexity -- predates the ceiling (55; 53 when it landed); must not grow
   constructor(scope: Construct, id: string, props: TaskApiProps) {
     super(scope, id);
 
@@ -256,8 +447,7 @@ export class TaskApi extends Construct {
     // Suppress Cognito rules not applicable for dev environment
     NagSuppressions.addResourceSuppressions(this.userPool, [
       { id: 'AwsSolutions-COG2', reason: 'MFA not required for dev environment — CLI-based auth flow' },
-      { id: 'AwsSolutions-COG3', reason: 'Advanced security mode (Plus tier) not required for dev environment' },
-      { id: 'AwsSolutions-COG8', reason: 'Cognito Plus tier / feature plan not required for dev environment — same rationale as COG3 (advanced security)' },
+      { id: 'AwsSolutions-COG8', reason: 'Cognito Plus tier / feature plan not required for dev environment (advanced security)' },
     ]);
 
     // --- REST API ---
@@ -279,10 +469,16 @@ export class TaskApi extends Construct {
       defaultCorsPreflightOptions: {
         allowOrigins: apigw.Cors.ALL_ORIGINS,
         allowMethods: apigw.Cors.ALL_METHODS,
+        // Browsers send only the request headers listed here. `POST /tasks` takes an
+        // `Idempotency-Key`; without it in the list the browser blocks the request
+        // before it is sent (the CLI is not a browser, so it never hit this).
+        allowHeaders: [...apigw.Cors.DEFAULT_HEADERS, 'Idempotency-Key'],
       },
     });
 
     // --- WAF Web ACL ---
+    const largeBodyWebhookPaths: readonly string[] = props.largeBodyWebhookPaths ?? LARGE_BODY_WEBHOOK_PATHS;
+    const signedWebhookPaths = LARGE_BODY_WEBHOOK_PATHS.filter(webhookPath => largeBodyWebhookPaths.includes(webhookPath));
     const webAcl = new wafv2.CfnWebACL(this, 'WebAcl', {
       defaultAction: { allow: {} },
       scope: 'REGIONAL',
@@ -291,12 +487,26 @@ export class TaskApi extends Construct {
         metricName: 'TaskApiWebAcl',
         sampledRequestsEnabled: true,
       },
+      // Sampling keeps the name and value of every header of a sampled request
+      // for three hours, readable with wafv2:GetSampledRequests. Two headers are
+      // a complete credential: `Authorization` (the Cognito token) and
+      // `X-API-Key` (the platform stores only the hash of that key). WAF writes
+      // REDACTED in their place; the rules still inspect the real request, and
+      // the header names match in any letter case.
+      dataProtectionConfig: {
+        dataProtections: [{
+          action: 'SUBSTITUTION',
+          field: { fieldType: 'SINGLE_HEADER', fieldKeys: ['authorization', 'x-api-key'] },
+        }],
+      },
       rules: [
         {
           // CRS for task paths that accept large bodies (inline base64
           // attachments up to 3 MB, presigned upload metadata). Excludes
-          // SizeRestrictions_BODY only; all other CRS rules apply. Payload
-          // size is bounded by API GW (10 MB) and validateAttachments().
+          // SizeRestrictions_BODY only; all other CRS rules apply, XSS
+          // included. Payload size is bounded by API GW (10 MB) and
+          // validateAttachments(). The signed webhook routes have their own
+          // rule (AWSManagedRulesCommonRuleSet-SignedWebhooks, below).
           name: 'AWSManagedRulesCommonRuleSet-TaskPaths',
           priority: 1,
           overrideAction: { none: {} },
@@ -305,45 +515,7 @@ export class TaskApi extends Construct {
               vendorName: 'AWS',
               name: 'AWSManagedRulesCommonRuleSet',
               excludedRules: [{ name: 'SizeRestrictions_BODY' }],
-              scopeDownStatement: {
-                orStatement: {
-                  statements: [
-                    {
-                      byteMatchStatement: {
-                        fieldToMatch: { uriPath: {} },
-                        positionalConstraint: 'STARTS_WITH',
-                        searchString: '/v1/tasks',
-                        textTransformations: [{ priority: 0, type: 'NONE' }],
-                      },
-                    },
-                    {
-                      // Linear webhook payloads > 8 KB (HMAC-verified in Lambda,
-                      // rate-limited by priority-4 rule below).
-                      byteMatchStatement: {
-                        fieldToMatch: { uriPath: {} },
-                        positionalConstraint: 'EXACTLY',
-                        searchString: '/v1/linear/webhook',
-                        textTransformations: [{ priority: 0, type: 'NONE' }],
-                      },
-                    },
-                    {
-                      // GitHub deployment_status webhook (preview-deploy
-                      // screenshot pipeline). The full payload (workflow run
-                      // history + deploy URLs + deployment metadata) exceeds
-                      // 8 KB and trips SizeRestrictions_BODY. HMAC-verified
-                      // in Lambda. (CloudWatch BlockedRequests metric
-                      // confirmed: SizeRestrictions_BODY fired, not RFI —
-                      // GenericRFI_BODY has never blocked on this WebACL.)
-                      byteMatchStatement: {
-                        fieldToMatch: { uriPath: {} },
-                        positionalConstraint: 'EXACTLY',
-                        searchString: '/v1/github/webhook',
-                        textTransformations: [{ priority: 0, type: 'NONE' }],
-                      },
-                    },
-                  ],
-                },
-              },
+              scopeDownStatement: uriPathMatch('STARTS_WITH', '/v1/tasks'),
             },
           },
           visibilityConfig: {
@@ -361,48 +533,12 @@ export class TaskApi extends Construct {
             managedRuleGroupStatement: {
               vendorName: 'AWS',
               name: 'AWSManagedRulesCommonRuleSet',
-              scopeDownStatement: {
-                andStatement: {
-                  statements: [
-                    {
-                      notStatement: {
-                        statement: {
-                          byteMatchStatement: {
-                            fieldToMatch: { uriPath: {} },
-                            positionalConstraint: 'STARTS_WITH',
-                            searchString: '/v1/tasks',
-                            textTransformations: [{ priority: 0, type: 'NONE' }],
-                          },
-                        },
-                      },
-                    },
-                    {
-                      notStatement: {
-                        statement: {
-                          byteMatchStatement: {
-                            fieldToMatch: { uriPath: {} },
-                            positionalConstraint: 'EXACTLY',
-                            searchString: '/v1/linear/webhook',
-                            textTransformations: [{ priority: 0, type: 'NONE' }],
-                          },
-                        },
-                      },
-                    },
-                    {
-                      notStatement: {
-                        statement: {
-                          byteMatchStatement: {
-                            fieldToMatch: { uriPath: {} },
-                            positionalConstraint: 'EXACTLY',
-                            searchString: '/v1/github/webhook',
-                            textTransformations: [{ priority: 0, type: 'NONE' }],
-                          },
-                        },
-                      },
-                    },
-                  ],
-                },
-              },
+              // Order preserved from the original rule so the legacy template is unchanged.
+              scopeDownStatement: allOf(['/v1/tasks', '/v1/jira/webhook', '/v1/linear/webhook', '/v1/github/webhook']
+                .filter(uriPath => uriPath === '/v1/tasks' || largeBodyWebhookPaths.includes(uriPath))
+                .map(uriPath => ({
+                  notStatement: { statement: uriPathMatch(uriPath === '/v1/tasks' ? 'STARTS_WITH' : 'EXACTLY', uriPath) },
+                }))),
             },
           },
           visibilityConfig: {
@@ -443,8 +579,10 @@ export class TaskApi extends Construct {
             sampledRequestsEnabled: true,
           },
         },
+        ...signedWebhookRules(signedWebhookPaths),
       ],
     });
+    this.webhookXssCountedAlarm = signedWebhookXssAlarm(this, webAcl, signedWebhookPaths);
 
     new wafv2.CfnWebACLAssociation(this, 'WebAclAssociation', {
       resourceArn: this.api.deploymentStage.stageArn,
@@ -474,6 +612,10 @@ export class TaskApi extends Construct {
       TASK_TABLE_NAME: props.taskTable.tableName,
       TASK_EVENTS_TABLE_NAME: props.taskEventsTable.tableName,
       TASK_RETENTION_DAYS: String(props.taskRetentionDays ?? DEFAULT_TASK_RETENTION_DAYS),
+      // Solution-attribution component label (#319): the `md/` segment for the
+      // REST API surface. The universal `app/` segment (AWS_SDK_UA_APP_ID) is
+      // set separately by the stack-level SolutionUaAspect.
+      ABCA_COMPONENT: 'api',
     };
     // The Node.js Lambda runtime ships an AWS SDK, but its pinned version
     // lags current. `@aws-sdk/client-bedrock-agentcore` in particular has
@@ -516,6 +658,10 @@ export class TaskApi extends Construct {
     if (props.attachmentsBucket) {
       createTaskEnv.ATTACHMENTS_BUCKET_NAME = props.attachmentsBucket.bucketName;
     }
+    if (props.budgetTable) {
+      createTaskEnv.BUDGET_TABLE_NAME = props.budgetTable.tableName;
+      createTaskEnv.USER_POOL_ID = this.userPool.userPoolId;
+    }
 
     const createTaskFn = new lambda.NodejsFunction(this, 'CreateTaskFn', {
       entry: path.join(handlersDir, 'create-task.ts'),
@@ -528,22 +674,40 @@ export class TaskApi extends Construct {
       timeout: Duration.seconds(API_HANDLER_TIMEOUT_SECONDS),
     });
 
+    // The per-user cap for the handlers here that read it. It has to match the
+    // orchestrator's (see the prop).
+    const maxConcurrentTasksPerUser = String(props.maxConcurrentTasksPerUser ?? 10);
+
     const getTaskFn = new lambda.NodejsFunction(this, 'GetTaskFn', {
       entry: path.join(handlersDir, 'get-task.ts'),
       handler: 'handler',
       runtime: Runtime.NODEJS_24_X,
       architecture: Architecture.ARM_64,
-      environment: commonEnv,
+      environment: {
+        ...commonEnv,
+        // #441: queue-position ETA heuristic must agree with the
+        // orchestrator's per-user admission cap.
+        MAX_CONCURRENT_TASKS_PER_USER: maxConcurrentTasksPerUser,
+      },
       bundling: commonBundling,
     });
 
+    const listTasksEnv: Record<string, string> = { ...commonEnv };
+    if (props.budgetTable) {
+      listTasksEnv.BUDGET_TABLE_NAME = props.budgetTable.tableName;
+    }
     const listTasksFn = new lambda.NodejsFunction(this, 'ListTasksFn', {
       entry: path.join(handlersDir, 'list-tasks.ts'),
       handler: 'handler',
       runtime: Runtime.NODEJS_24_X,
       architecture: Architecture.ARM_64,
-      environment: commonEnv,
+      environment: listTasksEnv,
       bundling: commonBundling,
+      // Task rows are large: a filtered list pages through up to 10 Queries of up to 1 MB
+      // each, and the scoreboard view through up to 24, four at a time. So this gets the
+      // API-handler settings, not the 3s / 128MB defaults.
+      timeout: Duration.seconds(API_HANDLER_TIMEOUT_SECONDS),
+      memorySize: API_HANDLER_MEMORY_MB,
     });
 
     const cancelTaskEnv: Record<string, string> = { ...commonEnv };
@@ -579,6 +743,25 @@ export class TaskApi extends Construct {
       bundling: commonBundling,
     });
 
+    // Operator replay bundle: aggregates TaskRecord + chronological
+    // TaskEvents. Reads both tables; commonEnv already carries both table names.
+    // Heaviest read path — GetItem + a multi-page Query loop (up to
+    // MAX_REPLAY_EVENTS / ~5 pages) + full-bundle serialization — so it gets the
+    // raised timeout/memory the other heavy handlers use rather than the 3s /
+    // 128MB defaults, which risk INIT-timeout 502s and OOM on long histories.
+    const getTaskReplayFn = new lambda.NodejsFunction(this, 'GetTaskReplayFn', {
+      entry: path.join(handlersDir, 'get-task-replay.ts'),
+      handler: 'handler',
+      runtime: Runtime.NODEJS_24_X,
+      architecture: Architecture.ARM_64,
+      environment: commonEnv,
+      bundling: commonBundling,
+      timeout: Duration.seconds(API_HANDLER_TIMEOUT_SECONDS),
+      // 512MB (not the 256MB standard): the bundle holds up to
+      // MAX_REPLAY_EVENT_BYTES of events in memory during serialization.
+      memorySize: SCREENING_HANDLER_MEMORY_MB,
+    });
+
     // --- IAM grants ---
     // Read-write for create and cancel (write task + event)
     props.taskTable.grantReadWriteData(createTaskFn);
@@ -605,9 +788,41 @@ export class TaskApi extends Construct {
       }));
     }
 
+    // ADR-021: cancelling a `lambda-microvm` task must actively terminate the
+    // MicroVM — leaving it to the 8-hour `maximumDurationInSeconds` cap would
+    // keep billing 16 vCPU and would hold account memory quota that gates
+    // admission of new tasks. Conditional for the same reason the AgentCore and
+    // ECS grants above are: a deployment without the backend gets no grant.
+    //
+    // ONLY `lambda:TerminateMicrovm`. `cancel-task.ts` sends
+    // `TerminateMicrovmCommand` and nothing else — it does not read MicroVM
+    // state first — so `lambda:GetMicrovm` would be a permission with no caller.
+    // The approve/deny Lambdas separately get ResumeMicrovm + GetMicrovm below.
+    //
+    // Resource is the MicroVM *image*, not the running instance: every MicroVM
+    // lifecycle action authorizes against `microvm-image:<name>` (Service
+    // Authorization Reference), so the per-session `microvmId` never appears in
+    // IAM — which is what lets this be scoped to the one platform-created image
+    // rather than an account-wide `microvm-image:*`. The ARN arrives as a
+    // `Lazy.string` because TaskApi is built before the MicroVM construct.
+    //
+    // `<arn>:*` sibling: version-suffix hedge, same rationale as the
+    // orchestrator's lifecycle grant in `task-orchestrator.ts` — still pinned to
+    // this image's name, so it can never match a different image.
+    if (props.lambdaMicrovmImageArn) {
+      cancelTaskFn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['lambda:TerminateMicrovm'],
+        resources: [props.lambdaMicrovmImageArn, `${props.lambdaMicrovmImageArn}:*`],
+      }));
+    }
+
     // Repo table read for onboarding gate
     if (props.repoTable) {
       props.repoTable.grantReadData(createTaskFn);
+    }
+    if (props.budgetTable) {
+      props.budgetTable.grantReadData(createTaskFn);
+      props.budgetTable.grantReadData(listTasksFn);
     }
 
     // Read-only for get, list, and events
@@ -615,6 +830,9 @@ export class TaskApi extends Construct {
     props.taskTable.grantReadData(listTasksFn);
     props.taskTable.grantReadData(getTaskEventsFn);
     props.taskEventsTable.grantReadData(getTaskEventsFn);
+    // Replay reads the task record (ownership + fields) and its events.
+    props.taskTable.grantReadData(getTaskReplayFn);
+    props.taskEventsTable.grantReadData(getTaskReplayFn);
 
     // Grant createTask permission to invoke the orchestrator
     if (props.orchestratorFunctionArn) {
@@ -650,6 +868,8 @@ export class TaskApi extends Construct {
       const confirmUploadsEnv: Record<string, string> = { ...commonEnv };
       confirmUploadsEnv.ATTACHMENTS_BUCKET_NAME = props.attachmentsBucket.bucketName;
       confirmUploadsEnv.USER_CONCURRENCY_TABLE_NAME = props.userConcurrencyTable.tableName;
+      // Without it the handler admits against its own fallback of 3.
+      confirmUploadsEnv.MAX_CONCURRENT_TASKS_PER_USER = maxConcurrentTasksPerUser;
       if (props.orchestratorFunctionArn) {
         confirmUploadsEnv.ORCHESTRATOR_FUNCTION_ARN = props.orchestratorFunctionArn;
       }
@@ -698,25 +918,38 @@ export class TaskApi extends Construct {
     }
 
     // Collect all Lambda functions for cdk-nag suppressions
-    const allFunctions: lambda.NodejsFunction[] = [createTaskFn, getTaskFn, listTasksFn, cancelTaskFn, getTaskEventsFn];
+    const allFunctions: lambda.NodejsFunction[] = [createTaskFn, getTaskFn, listTasksFn, cancelTaskFn, getTaskEventsFn, getTaskReplayFn];
     if (confirmUploadsFn) allFunctions.push(confirmUploadsFn);
+
+    // Every `LambdaIntegration` below passes `allowTestInvoke: false`, dropping the
+    // second `AWS::Lambda::Permission` per method that CDK emits by default for the
+    // API Gateway console's "TEST" button, which nothing here invokes. Real traffic is
+    // unaffected: `scopePermissionToMethod` stays at its default `true`, so each route
+    // keeps its own narrowly-scoped `SourceArn`. Keep new routes consistent;
+    // `test/synthesis/deployment.test.ts` checks method-scoped permissions and
+    // rejects `test-invoke-stage` grants in every parent/nested deployment template.
 
     // --- API resource tree: /tasks ---
     const tasks = this.api.root.addResource('tasks');
-    tasks.addMethod('POST', new apigw.LambdaIntegration(createTaskFn), cognitoAuthOptions);
-    tasks.addMethod('GET', new apigw.LambdaIntegration(listTasksFn), cognitoAuthOptions);
+    tasks.addMethod('POST', new apigw.LambdaIntegration(createTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+    tasks.addMethod('GET', new apigw.LambdaIntegration(listTasksFn, { allowTestInvoke: false }), cognitoAuthOptions);
 
     const taskById = tasks.addResource('{task_id}');
-    taskById.addMethod('GET', new apigw.LambdaIntegration(getTaskFn), cognitoAuthOptions);
-    taskById.addMethod('DELETE', new apigw.LambdaIntegration(cancelTaskFn), cognitoAuthOptions);
+    taskById.addMethod('GET', new apigw.LambdaIntegration(getTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+    taskById.addMethod('DELETE', new apigw.LambdaIntegration(cancelTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
 
     const events = taskById.addResource('events');
-    events.addMethod('GET', new apigw.LambdaIntegration(getTaskEventsFn), cognitoAuthOptions);
+    events.addMethod('GET', new apigw.LambdaIntegration(getTaskEventsFn, { allowTestInvoke: false }), cognitoAuthOptions);
+
+    // Operator replay bundle: GET /tasks/{task_id}/replay. Same Cognito
+    // owner-scoped auth as GET /tasks/{task_id} (cognitoAuthOptions).
+    const replay = taskById.addResource('replay');
+    replay.addMethod('GET', new apigw.LambdaIntegration(getTaskReplayFn, { allowTestInvoke: false }), cognitoAuthOptions);
 
     // --- Confirm-uploads endpoint: POST /tasks/{task_id}/confirm-uploads ---
     if (confirmUploadsFn) {
       const confirmUploads = taskById.addResource('confirm-uploads');
-      confirmUploads.addMethod('POST', new apigw.LambdaIntegration(confirmUploadsFn), cognitoAuthOptions);
+      confirmUploads.addMethod('POST', new apigw.LambdaIntegration(confirmUploadsFn, { allowTestInvoke: false }), cognitoAuthOptions);
     }
 
     // --- Trace URL endpoint (design §10.1): GET /tasks/{task_id}/trace ---
@@ -765,7 +998,7 @@ export class TaskApi extends Construct {
       }));
 
       const trace = taskById.addResource('trace');
-      trace.addMethod('GET', new apigw.LambdaIntegration(getTraceUrlFn), cognitoAuthOptions);
+      trace.addMethod('GET', new apigw.LambdaIntegration(getTraceUrlFn, { allowTestInvoke: false }), cognitoAuthOptions);
 
       allFunctions.push(getTraceUrlFn);
     }
@@ -809,7 +1042,7 @@ export class TaskApi extends Construct {
       }
 
       const nudge = taskById.addResource('nudge');
-      nudge.addMethod('POST', new apigw.LambdaIntegration(nudgeTaskFn), cognitoAuthOptions);
+      nudge.addMethod('POST', new apigw.LambdaIntegration(nudgeTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
 
       allFunctions.push(nudgeTaskFn);
     }
@@ -854,6 +1087,14 @@ export class TaskApi extends Construct {
       props.taskTable.grantReadWriteData(denyTaskFn);
       props.taskApprovalsTable.grantReadWriteData(denyTaskFn);
       props.taskEventsTable.grantReadWriteData(denyTaskFn);
+      if (props.lambdaMicrovmImageArn) {
+        for (const decisionFn of [approveTaskFn, denyTaskFn]) {
+          decisionFn.addToRolePolicy(new iam.PolicyStatement({
+            actions: ['lambda:GetMicrovm', 'lambda:ResumeMicrovm'],
+            resources: [props.lambdaMicrovmImageArn, `${props.lambdaMicrovmImageArn}:*`],
+          }));
+        }
+      }
 
       // GetPendingFn — GET /pending
       const getPendingFn = new lambda.NodejsFunction(this, 'GetPendingFn', {
@@ -892,19 +1133,19 @@ export class TaskApi extends Construct {
       const approveTask = taskById.addResource('approve');
       approveTask.addMethod(
         'POST',
-        new apigw.LambdaIntegration(approveTaskFn),
+        new apigw.LambdaIntegration(approveTaskFn, { allowTestInvoke: false }),
         cognitoAuthOptions,
       );
       const denyTask = taskById.addResource('deny');
       denyTask.addMethod(
         'POST',
-        new apigw.LambdaIntegration(denyTaskFn),
+        new apigw.LambdaIntegration(denyTaskFn, { allowTestInvoke: false }),
         cognitoAuthOptions,
       );
       const pending = this.api.root.addResource('pending');
       pending.addMethod(
         'GET',
-        new apigw.LambdaIntegration(getPendingFn),
+        new apigw.LambdaIntegration(getPendingFn, { allowTestInvoke: false }),
         cognitoAuthOptions,
       );
 
@@ -950,11 +1191,106 @@ export class TaskApi extends Construct {
         const policies = repoById.addResource('policies');
         policies.addMethod(
           'GET',
-          new apigw.LambdaIntegration(getPoliciesFn),
+          new apigw.LambdaIntegration(getPoliciesFn, { allowTestInvoke: false }),
           cognitoAuthOptions,
         );
         allFunctions.push(getPoliciesFn);
       }
+    }
+
+    // --- Platform API key infrastructure (only when apiKeyTable is provided) ---
+    //
+    // Default: webhook management routes stay Cognito-only. When an API key
+    // table is wired, a unified REQUEST authorizer replaces Cognito on those
+    // routes so they accept EITHER a Cognito JWT OR a `webhooks:manage` API
+    // key. Key *creation* stays Cognito-gated.
+    let webhookMgmtAuthOptions: apigw.MethodOptions = cognitoAuthOptions;
+
+    if (props.apiKeyTable) {
+      const apiKeyEnv: Record<string, string> = {
+        API_KEY_TABLE_NAME: props.apiKeyTable.tableName,
+        API_KEY_RETENTION_DAYS: String(props.apiKeyRetentionDays ?? DEFAULT_WEBHOOK_RETENTION_DAYS),
+        // Solution-attribution component label (#319): API-key management is
+        // part of the REST API surface. apiKeyEnv does NOT spread commonEnv, so
+        // set it explicitly here rather than relying on the `api` default fallback.
+        ABCA_COMPONENT: 'api',
+      };
+
+      // --- Unified authorizer: Cognito JWT OR platform API key ---
+      const apiKeyAuthorizerFn = new lambda.NodejsFunction(this, 'ApiKeyAuthorizerFn', {
+        entry: path.join(handlersDir, 'api-key-authorizer.ts'),
+        handler: 'handler',
+        runtime: Runtime.NODEJS_24_X,
+        architecture: Architecture.ARM_64,
+        environment: {
+          API_KEY_TABLE_NAME: props.apiKeyTable.tableName,
+          API_KEY_REQUIRED_SCOPE: 'webhooks:manage',
+          USER_POOL_ID: this.userPool.userPoolId,
+          APP_CLIENT_ID: this.appClient.userPoolClientId,
+          // #319: REST API surface (see apiKeyEnv above).
+          ABCA_COMPONENT: 'api',
+        },
+        bundling: commonBundling,
+      });
+      props.apiKeyTable.grantReadData(apiKeyAuthorizerFn);
+
+      // No fixed identity source: a request carries EITHER Authorization OR
+      // X-API-Key, never a guaranteed one. Multiple identity sources are AND-ed
+      // and would short-circuit to 401 before the Lambda runs, so we leave them
+      // empty and disable caching (the Lambda decides on every request).
+      const webhookMgmtAuthorizer = new apigw.RequestAuthorizer(this, 'ApiKeyOrJwtAuthorizer', {
+        handler: apiKeyAuthorizerFn,
+        identitySources: [],
+        resultsCacheTtl: Duration.seconds(0),
+      });
+
+      webhookMgmtAuthOptions = {
+        authorizer: webhookMgmtAuthorizer,
+        authorizationType: apigw.AuthorizationType.CUSTOM,
+        requestValidator,
+      };
+
+      // --- API key management Lambdas (Cognito-authenticated — minting a key
+      // requires a real interactive user) ---
+      const createApiKeyFn = new lambda.NodejsFunction(this, 'CreateApiKeyFn', {
+        entry: path.join(handlersDir, 'create-api-key.ts'),
+        handler: 'handler',
+        runtime: Runtime.NODEJS_24_X,
+        architecture: Architecture.ARM_64,
+        environment: apiKeyEnv,
+        bundling: commonBundling,
+      });
+
+      const listApiKeysFn = new lambda.NodejsFunction(this, 'ListApiKeysFn', {
+        entry: path.join(handlersDir, 'list-api-keys.ts'),
+        handler: 'handler',
+        runtime: Runtime.NODEJS_24_X,
+        architecture: Architecture.ARM_64,
+        environment: apiKeyEnv,
+        bundling: commonBundling,
+      });
+
+      const deleteApiKeyFn = new lambda.NodejsFunction(this, 'DeleteApiKeyFn', {
+        entry: path.join(handlersDir, 'delete-api-key.ts'),
+        handler: 'handler',
+        runtime: Runtime.NODEJS_24_X,
+        architecture: Architecture.ARM_64,
+        environment: apiKeyEnv,
+        bundling: commonBundling,
+      });
+
+      props.apiKeyTable.grantReadWriteData(createApiKeyFn);
+      props.apiKeyTable.grantReadData(listApiKeysFn);
+      props.apiKeyTable.grantReadWriteData(deleteApiKeyFn);
+
+      const apiKeys = this.api.root.addResource('api-keys');
+      apiKeys.addMethod('POST', new apigw.LambdaIntegration(createApiKeyFn, { allowTestInvoke: false }), cognitoAuthOptions);
+      apiKeys.addMethod('GET', new apigw.LambdaIntegration(listApiKeysFn, { allowTestInvoke: false }), cognitoAuthOptions);
+
+      const apiKeyById = apiKeys.addResource('{key_id}');
+      apiKeyById.addMethod('DELETE', new apigw.LambdaIntegration(deleteApiKeyFn, { allowTestInvoke: false }), cognitoAuthOptions);
+
+      allFunctions.push(apiKeyAuthorizerFn, createApiKeyFn, listApiKeysFn, deleteApiKeyFn);
     }
 
     // --- Webhook endpoints (only when webhookTable is provided) ---
@@ -962,6 +1298,9 @@ export class TaskApi extends Construct {
       const webhookEnv: Record<string, string> = {
         WEBHOOK_TABLE_NAME: props.webhookTable.tableName,
         WEBHOOK_RETENTION_DAYS: String(props.webhookRetentionDays ?? DEFAULT_WEBHOOK_RETENTION_DAYS),
+        // Solution-attribution component label (#319): webhook ingest surface.
+        // (webhookEnv does NOT spread commonEnv, so set it explicitly here.)
+        ABCA_COMPONENT: 'webhook',
       };
 
       // --- Webhook management Lambdas (Cognito-authenticated) ---
@@ -1003,12 +1342,16 @@ export class TaskApi extends Construct {
       });
 
       // --- Webhook task creation Lambda ---
+      // Same env as createTask, but this is the webhook ingest surface, so
+      // relabel the #319 solution-attribution component to `webhook` (matches
+      // the sibling webhook Lambdas above; createTaskEnv inherits `api`).
+      const webhookCreateTaskEnv: Record<string, string> = { ...createTaskEnv, ABCA_COMPONENT: 'webhook' };
       const webhookCreateTaskFn = new lambda.NodejsFunction(this, 'WebhookCreateTaskFn', {
         entry: path.join(handlersDir, 'webhook-create-task.ts'),
         handler: 'handler',
         runtime: Runtime.NODEJS_24_X,
         architecture: Architecture.ARM_64,
-        environment: createTaskEnv,
+        environment: webhookCreateTaskEnv,
         bundling: attachmentScreeningBundling,
         memorySize: HEAVY_ATTACHMENT_HANDLER_MEMORY_MB,
         timeout: Duration.seconds(API_HANDLER_TIMEOUT_SECONDS),
@@ -1025,6 +1368,13 @@ export class TaskApi extends Construct {
       props.taskEventsTable.grantReadWriteData(webhookCreateTaskFn);
       if (props.repoTable) {
         props.repoTable.grantReadData(webhookCreateTaskFn);
+      }
+      if (props.budgetTable) {
+        props.budgetTable.grantReadData(webhookCreateTaskFn);
+        webhookCreateTaskFn.addToRolePolicy(new iam.PolicyStatement({
+          actions: ['cognito-idp:AdminListGroupsForUser'],
+          resources: [this.userPool.userPoolArn],
+        }));
       }
 
       if (props.orchestratorFunctionArn) {
@@ -1095,15 +1445,29 @@ export class TaskApi extends Construct {
       };
 
       // --- API resource tree: /webhooks ---
+      // Management routes use the unified authorizer when an API key table is
+      // wired (JWT or `webhooks:manage` key), else fall back to Cognito-only.
       const webhooks = this.api.root.addResource('webhooks');
-      webhooks.addMethod('POST', new apigw.LambdaIntegration(createWebhookFn), cognitoAuthOptions);
-      webhooks.addMethod('GET', new apigw.LambdaIntegration(listWebhooksFn), cognitoAuthOptions);
+      const createWebhookMethod = webhooks.addMethod('POST', new apigw.LambdaIntegration(createWebhookFn, { allowTestInvoke: false }), webhookMgmtAuthOptions);
+      const listWebhooksMethod = webhooks.addMethod('GET', new apigw.LambdaIntegration(listWebhooksFn, { allowTestInvoke: false }), webhookMgmtAuthOptions);
 
       const webhookById = webhooks.addResource('{webhook_id}');
-      webhookById.addMethod('DELETE', new apigw.LambdaIntegration(deleteWebhookFn), cognitoAuthOptions);
+      const deleteWebhookMethod = webhookById.addMethod('DELETE', new apigw.LambdaIntegration(deleteWebhookFn, { allowTestInvoke: false }), webhookMgmtAuthOptions);
+
+      // When the unified authorizer is in use these methods are CUSTOM, not
+      // Cognito — suppress COG4 (the authorizer still enforces a Cognito JWT
+      // or a scoped API key).
+      if (props.apiKeyTable) {
+        NagSuppressions.addResourceSuppressions([createWebhookMethod, listWebhooksMethod, deleteWebhookMethod], [
+          {
+            id: 'AwsSolutions-COG4',
+            reason: 'Webhook management uses a unified REQUEST authorizer accepting a Cognito JWT or a scoped platform API key — by design for headless automation',
+          },
+        ]);
+      }
 
       const webhookTasks = webhooks.addResource('tasks');
-      const webhookTasksMethod = webhookTasks.addMethod('POST', new apigw.LambdaIntegration(webhookCreateTaskFn), webhookAuthOptions);
+      const webhookTasksMethod = webhookTasks.addMethod('POST', new apigw.LambdaIntegration(webhookCreateTaskFn, { allowTestInvoke: false }), webhookAuthOptions);
 
       NagSuppressions.addResourceSuppressions(webhookTasksMethod, [
         {
@@ -1116,6 +1480,11 @@ export class TaskApi extends Construct {
       allFunctions.push(createWebhookFn, listWebhooksFn, deleteWebhookFn, webhookAuthorizerFn, webhookCreateTaskFn);
     }
 
+    // Agent asset registry endpoints (#246) live in their own NestedStack with a
+    // separate RestApi (see RegistryApi + agent.ts) so their ~35 resources don't
+    // count against this root stack's 500-resource CloudFormation limit. Nothing
+    // for the registry API is created here.
+
     // --- cdk-nag suppressions for CDK-generated IAM policies ---
     for (const fn of allFunctions) {
       NagSuppressions.addResourceSuppressions(fn, [
@@ -1125,7 +1494,7 @@ export class TaskApi extends Construct {
         },
         {
           id: 'AwsSolutions-IAM5',
-          reason: 'DynamoDB index/* wildcards generated by CDK grantReadWriteData/grantReadData for GSI access',
+          reason: 'DynamoDB index/* wildcards generated by CDK grantReadWriteData/grantReadData for GSI access; ecs:StopTask is conditioned on the cluster ARN; Lambda MicroVM cancel/wake actions (TerminateMicrovm/GetMicrovm/ResumeMicrovm) are scoped to the single platform MicroVM image ARN plus a <arn>:* version-suffix sibling (delivered as a Lazy.string because TaskApi is built before the MicroVM construct) — ADR-021',
         },
       ], true);
     }

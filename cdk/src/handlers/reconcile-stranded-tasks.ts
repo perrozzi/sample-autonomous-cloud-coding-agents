@@ -48,8 +48,9 @@ import {
 } from '@aws-sdk/client-dynamodb';
 import { ulid } from 'ulid';
 import { logger } from './shared/logger';
+import { makeClient } from './shared/ua';
 
-const ddb = new DynamoDBClient({});
+const ddb = makeClient(DynamoDBClient);
 const TASK_TABLE = process.env.TASK_TABLE_NAME!;
 const EVENTS_TABLE = process.env.TASK_EVENTS_TABLE_NAME!;
 const CONCURRENCY_TABLE = process.env.USER_CONCURRENCY_TABLE_NAME!;
@@ -123,8 +124,22 @@ async function findStrandedCandidates(
       const createdAt = item.created_at?.S;
       if (!taskId || !userId || !createdAt) continue;
 
-      const createdMs = Date.parse(createdAt);
-      const ageSec = Math.floor((now.getTime() - createdMs) / 1000);
+      // Age by time-in-CURRENT-status, not creation time (#441). A task
+      // that waited in the admission queue longer than the stranded
+      // timeout and was then picked up (QUEUED -> SUBMITTED) has an old
+      // created_at but a fresh status entry — failing it here would kill
+      // it before its pipeline attaches. status_created_at is
+      // `<STATUS>#<iso>`; created_at <= status-entry time always, so the
+      // GSI cutoff on created_at remains a correct superset pre-filter.
+      // Records missing/with a malformed status_created_at fall back to
+      // created_at (pre-#441 behavior).
+      const statusEnteredAt = item.status_created_at?.S?.split('#')[1];
+      const ageAnchor = statusEnteredAt && !Number.isNaN(Date.parse(statusEnteredAt))
+        ? statusEnteredAt
+        : createdAt;
+      const anchorMs = Date.parse(ageAnchor);
+      const ageSec = Math.floor((now.getTime() - anchorMs) / 1000);
+      if (ageSec < timeoutSeconds) continue;
 
       matches.push({
         task_id: taskId,
@@ -158,21 +173,26 @@ async function failStrandedTask(task: StrandedCandidate): Promise<boolean> {
       + 'the runtime, or the agent container crashed during startup.';
 
   // 1. Conditional status transition — only if still in the stranded state.
+  //    The orchestrator that stamps the retention ttl at finalize may be gone
+  //    or may never have started, so it is stamped here; a finalize that still
+  //    comes overwrites it with its own.
+  const ttl = Math.floor(Date.now() / 1000) + TASK_RETENTION_DAYS * 24 * 3600;
   try {
     await ddb.send(new UpdateItemCommand({
       TableName: TASK_TABLE,
       Key: { task_id: { S: task.task_id } },
       UpdateExpression:
         'SET #s = :failed, updated_at = :now, completed_at = :now, '
-        + 'error_message = :err, status_created_at = :sca',
+        + 'error_message = :err, status_created_at = :sca, #ttl = :ttl',
       ConditionExpression: '#s = :expected',
-      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeNames: { '#s': 'status', '#ttl': 'ttl' },
       ExpressionAttributeValues: {
         ':failed': { S: 'FAILED' },
         ':expected': { S: task.status },
         ':now': { S: now },
         ':err': { S: errorMessage },
         ':sca': { S: `FAILED#${now}` },
+        ':ttl': { N: String(ttl) },
       },
     }));
   } catch (err: unknown) {
@@ -190,7 +210,6 @@ async function failStrandedTask(task: StrandedCandidate): Promise<boolean> {
 
   // 2. Emit task_stranded + task_failed events. Best-effort — loss of an
   //    event is acceptable; the task record is the source of truth.
-  const ttl = Math.floor(Date.now() / 1000) + TASK_RETENTION_DAYS * 24 * 3600;
   try {
     await ddb.send(new PutItemCommand({
       TableName: EVENTS_TABLE,

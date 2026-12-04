@@ -21,8 +21,11 @@
 
 import { Command } from 'commander';
 import { makeAdminCommand } from '../commands/admin';
+import { makeApiKeyCommand } from '../commands/api-key';
 import { makeApproveCommand } from '../commands/approve';
+import { makeBudgetCommand } from '../commands/budget';
 import { makeCancelCommand } from '../commands/cancel';
+import { makeChangePasswordCommand } from '../commands/change-password';
 import { makeConfigureCommand } from '../commands/configure';
 import { makeDenyCommand } from '../commands/deny';
 import { makeEventsCommand } from '../commands/events';
@@ -36,16 +39,21 @@ import { makeOpsCommand } from '../commands/ops';
 import { makePendingCommand } from '../commands/pending';
 import { makePlatformCommand } from '../commands/platform';
 import { makePoliciesCommand } from '../commands/policies';
+import { makeRegistryCommand } from '../commands/registry';
+import { makeReplayCommand } from '../commands/replay';
 import { makeRepoCommand } from '../commands/repo';
 import { makeRuntimeCommand } from '../commands/runtime';
+import { makeSetupCommand } from '../commands/setup';
 import { makeSlackCommand } from '../commands/slack';
+import { makeStatsCommand } from '../commands/stats';
 import { makeStatusCommand } from '../commands/status';
 import { makeSubmitCommand } from '../commands/submit';
 import { makeTraceCommand } from '../commands/trace';
 import { makeWatchCommand } from '../commands/watch';
 import { makeWebhookCommand } from '../commands/webhook';
 import { setVerbose } from '../debug';
-import { ApiError, CliError } from '../errors';
+import { CliError } from '../errors';
+import { applyDefaultAppId } from '../ua';
 
 const program = new Command();
 
@@ -54,24 +62,28 @@ program
   .description('Background Agent CLI — submit and manage coding tasks')
   .version('0.0.0')
   .option('--verbose', 'Enable debug output')
-  .hook('preAction', (_thisCommand, actionCommand) => {
-    // Resolve --verbose from the root program, not the subcommand
-    const rootOpts = actionCommand.parent?.opts() ?? actionCommand.opts();
-    if (rootOpts.verbose) {
+  .hook('preAction', (thisCommand) => {
+    // thisCommand is the root program, which owns --verbose, whatever subcommand runs
+    if (thisCommand.opts().verbose) {
       setVerbose(true);
     }
   });
 
+program.addCommand(makeSetupCommand());
 program.addCommand(makeConfigureCommand());
 program.addCommand(makeLoginCommand());
+program.addCommand(makeChangePasswordCommand());
 program.addCommand(makeSubmitCommand());
 program.addCommand(makeListCommand());
 program.addCommand(makeStatusCommand());
+program.addCommand(makeReplayCommand());
 program.addCommand(makeCancelCommand());
 program.addCommand(makeNudgeCommand());
 program.addCommand(makeApproveCommand());
 program.addCommand(makeDenyCommand());
 program.addCommand(makePendingCommand());
+program.addCommand(makeBudgetCommand());
+program.addCommand(makeStatsCommand());
 program.addCommand(makePoliciesCommand());
 program.addCommand(makeEventsCommand());
 program.addCommand(makeSlackCommand());
@@ -85,7 +97,28 @@ program.addCommand(makeOpsCommand());
 program.addCommand(makeWatchCommand());
 program.addCommand(makeTraceCommand());
 program.addCommand(makeWebhookCommand());
+program.addCommand(makeApiKeyCommand());
 program.addCommand(makeAdminCommand());
+program.addCommand(makeRegistryCommand());
+
+/**
+ * Parse ``argv`` and run the command it names. A failure is reported on
+ * stderr and sets ``process.exitCode``; the returned promise never rejects.
+ */
+export async function run(argv: string[]): Promise<void> {
+  await program
+    .parseAsync(argv)
+    .catch((err: unknown) => {
+      if (err instanceof Error) {
+        console.error(`Error: ${err.message}`);
+      } else {
+        console.error('An unexpected error occurred.');
+      }
+      // CliError carries a per-failure-class exit code (e.g. 2 for
+      // wait-timeout) so scripts can branch on it; everything else is 1.
+      process.exitCode = err instanceof CliError ? err.exitCode : 1;
+    });
+}
 
 // Execute the CLI only when run directly. Importing this module (e.g.
 // from a test harness or a wrapper) must not parse the importer's
@@ -95,20 +128,11 @@ program.addCommand(makeAdminCommand());
 // program object. Commands under ``cli/src/commands/*`` already export
 // ``makeXxxCommand()`` factories for direct invocation in tests.
 if (require.main === module) {
-  program
-    .parseAsync(process.argv)
-    .catch((err: unknown) => {
-      if (err instanceof CliError || err instanceof ApiError) {
-        console.error(`Error: ${err.message}`);
-      } else if (err instanceof Error) {
-        console.error(`Error: ${err.message}`);
-      } else {
-        console.error('An unexpected error occurred.');
-      }
-      // CliError carries a per-failure-class exit code (e.g. 2 for
-      // wait-timeout) so scripts can branch on it; everything else is 1.
-      process.exitCode = err instanceof CliError ? err.exitCode : 1;
-    })
+  // Default the SDK solution-attribution app-id for this process (#319) before
+  // any AWS SDK client is constructed. Only sets it when unset, so an operator
+  // exporting AWS_SDK_UA_APP_ID='' (or any value) keeps full control.
+  applyDefaultAppId();
+  void run(process.argv)
     .finally(() => {
       // Node's global ``fetch`` (undici) keeps TCP sockets alive in a
       // connection pool by default. After a long-running command like

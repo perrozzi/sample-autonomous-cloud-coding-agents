@@ -37,6 +37,7 @@ export interface RepoConfigRow {
   readonly model_id?: string;
   readonly max_turns?: number;
   readonly max_budget_usd?: number;
+  readonly memory_token_budget?: number;
   readonly system_prompt_overrides?: string;
   readonly github_token_secret_arn?: string;
   readonly poll_interval_ms?: number;
@@ -148,10 +149,4 @@ export async function listRepoConfigs(
   } while (lastEvaluatedKey);
 
   return items.sort((a, b) => a.repo.localeCompare(b.repo));
-}
-
-/** Count active repos in RepoTable. */
-export async function countActiveRepos(region: string, tableName: string): Promise<number> {
-  const repos = await listRepoConfigs(region, tableName);
-  return repos.filter((r) => r.status === 'active').length;
 }
